@@ -7,10 +7,10 @@
     return encodeURIComponent(String(value || ""));
   }
 
-  function queryString(params = {}) {
+  function queryString(params = {}, { keepEmpty = false } = {}) {
     const search = new URLSearchParams();
     Object.entries(params).forEach(([key, value]) => {
-      if (value !== undefined && value !== null && value !== "") {
+      if (value !== undefined && value !== null && (keepEmpty || value !== "")) {
         search.set(key, String(value));
       }
     });
@@ -43,6 +43,15 @@
       const error = new Error(data.message || `${response.status} ${response.statusText}`);
       error.status = response.status;
       error.payload = data;
+      if (response.status === 403 && data.error === "EMAIL_NOT_ALLOWED") {
+        authStatus = null;
+        authPromise = null;
+        window.dispatchEvent(
+          new CustomEvent("airflow:access-denied", {
+            detail: { message: error.message },
+          }),
+        );
+      }
       throw error;
     }
     return data;
@@ -187,7 +196,9 @@
     getDagCode: async (dagId) =>
       authenticatedRequest(`/api/airflow/dags/${encodePart(dagId)}/code`),
     listDags: async (owner) =>
-      authenticatedRequest(`/api/airflow/dags${queryString({ owner })}`),
+      authenticatedRequest(
+        `/api/airflow/dags${queryString({ owner }, { keepEmpty: true })}`,
+      ),
     setDagPaused: async (dagId, isPaused) =>
       authenticatedRequest(`/api/airflow/dags/${encodePart(dagId)}/paused`, {
         method: "PATCH",

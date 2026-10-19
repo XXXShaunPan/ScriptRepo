@@ -36,6 +36,35 @@
   display: none !important;
 }
 
+.access-denied-view {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.access-denied-card {
+  width: min(100%, 480px);
+  padding: 28px;
+  border: 1px solid var(--blue-line);
+  border-radius: 12px;
+  background: var(--pane);
+  box-shadow: var(--elevated-shadow);
+  overflow-wrap: anywhere;
+}
+
+.access-denied-card h1 {
+  margin: 0 0 16px;
+  color: var(--ink);
+  font-size: 24px;
+}
+
+.access-denied-card p {
+  color: var(--muted);
+  line-height: 1.6;
+}
+
 body {
   margin: 0;
   min-width: 0;

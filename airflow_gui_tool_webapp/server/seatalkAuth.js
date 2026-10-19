@@ -162,6 +162,11 @@ function identityKey(value) {
   return normalizeIdentity(value).toLowerCase();
 }
 
+function hasLovitoEmail(user) {
+  const email = normalizeIdentity(user?.email);
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && /lovito/i.test(email);
+}
+
 function userIdentityCandidates(user = {}) {
   const email = normalizeIdentity(user.email);
   return [
@@ -223,6 +228,7 @@ function publicUser(user = {}, adminEmployeeCodes = []) {
 
 module.exports = {
   SeaTalkAuth,
+  hasLovitoEmail,
   isAdminUser,
   publicUser,
   userIdentityCandidates,

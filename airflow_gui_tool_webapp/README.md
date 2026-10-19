@@ -24,6 +24,13 @@ npm run dev
 Open `http://127.0.0.1:5178`.
 
 When `ALLOW_DEV_AUTH=true`, a normal browser session logs in as `DEV_USER_EMPLOYEE_CODE`. Disable this in production.
+`DEV_USER_EMAIL` must also be a valid email containing `lovito` (case-insensitive); development auth does not bypass the email restriction.
+
+## Access and Filtering
+
+- Only users whose verified SeaTalk email contains `lovito` (case-insensitive) can access task data. For example, `yona.zhu@lovitomobile-external.com` and `shaun.pan@lovito.com` are allowed. Missing or invalid emails are rejected with HTTP 403. The server also rechecks existing sessions on every API request; denied users see an access-restricted page instead of the workspace.
+- The Owner filter accepts regular expressions: `Shaun|Yona`, `^Shaun$`, or `/shaun/i`. Bare patterns are case-insensitive; `/pattern/flags` uses the specified flags. Empty input shows all owners. Invalid patterns return HTTP 400 instead of falling back to an unfiltered list.
+- The viewport-space warning only applies to the desktop layout. At the existing mobile breakpoint (`max-width: 900px`), the responsive layout is used without the desktop-size warning, including after rotation or keyboard resize.
 
 ## Production Env
 

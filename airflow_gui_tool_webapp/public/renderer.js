@@ -93,6 +93,7 @@ const state = {
   isTerminating: false,
   isLoading: false,
   hasInitialized: false,
+  accessDenied: false,
   viewportIsTooSmall: false,
   viewportWarningDismissed: false,
   viewportResizeTimer: null,
@@ -105,6 +106,9 @@ function $(id) {
 
 function cacheElements() {
   [
+    "appShell",
+    "accessDeniedView",
+    "accessDeniedMessage",
     "connectionText",
     "airflowServiceSelect",
     "ownerInput",
@@ -247,8 +251,10 @@ async function init() {
       setMobileView("dag", { save: false });
     }
   } catch (error) {
-    showToast(`初始化失败：${error.message}`, "error");
-    renderError(elements.dagList, error);
+    if (!state.accessDenied) {
+      showToast(`初始化失败：${error.message}`, "error");
+      renderError(elements.dagList, error);
+    }
   } finally {
     setBusy(false);
     state.hasInitialized = true;
@@ -258,7 +264,24 @@ async function init() {
   }
 }
 
+function showAccessDenied(message) {
+  state.accessDenied = true;
+  stopPolling();
+  window.clearTimeout(state.viewportResizeTimer);
+  elements.appShell.hidden = true;
+  document.querySelectorAll(".modal-backdrop").forEach((modal) => {
+    modal.hidden = true;
+  });
+  elements.toastHost.replaceChildren();
+  elements.accessDeniedMessage.textContent = message;
+  elements.accessDeniedView.hidden = false;
+  elements.accessDeniedView.focus();
+}
+
 function bindEvents() {
+  window.addEventListener("airflow:access-denied", (event) => {
+    showAccessDenied(event.detail.message);
+  });
   elements.refreshAllButton.addEventListener("click", () =>
     refreshDags({ restore: false }),
   );
@@ -483,10 +506,14 @@ function scheduleViewportSizeCheck() {
 }
 
 function checkViewportSize({ force = false } = {}) {
+  if (state.accessDenied) {
+    return;
+  }
   const viewport = getViewportSize();
   const isTooSmall =
-    viewport.width < VIEWPORT_WARNING_THRESHOLD.width ||
-    viewport.height < VIEWPORT_WARNING_THRESHOLD.height;
+    !isMobileViewport() &&
+    (viewport.width < VIEWPORT_WARNING_THRESHOLD.width ||
+      viewport.height < VIEWPORT_WARNING_THRESHOLD.height);
 
   if (!isTooSmall) {
     const wasTooSmall = state.viewportIsTooSmall;
@@ -2183,6 +2210,7 @@ async function downloadUpdate() {
 
 function maybeOpenGuideTips() {
   if (
+    !state.accessDenied &&
     !state.lastView.guideTipsSeen &&
     !state.viewportIsTooSmall &&
     elements.viewportWarningModal.hidden
@@ -3197,6 +3225,9 @@ function renderError(container, error) {
 }
 
 function showToast(message, type = "default") {
+  if (state.accessDenied) {
+    return;
+  }
   const toast = document.createElement("div");
   toast.className = `toast ${type}`;
   toast.textContent = message;

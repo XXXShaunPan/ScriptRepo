@@ -4,6 +4,8 @@ const path = require("node:path");
 const test = require("node:test");
 const request = require("supertest");
 const { createApp } = require("../server/index");
+const { hasLovitoEmail } = require("../server/seatalkAuth");
+const { AirflowClient } = require("../src/airflowClient");
 const {
   parseEnvContent,
   normalizeAirflowService,
@@ -27,7 +29,7 @@ function testConfig({ admins = [], allowDevAuth = true } = {}) {
       allowDevAuth,
       devUser: {
         employeeCode: "dev",
-        email: "dev@example.com",
+        email: "dev@lovito.com",
         name: "Dev User",
       },
     },
@@ -142,7 +144,7 @@ test("uses SeaTalk username before numeric employee code", async () => {
       verifySSOToken: async () => ({
         employeeCode: "123456",
         username: "shaun.pan",
-        email: "shaun.pan@example.com",
+        email: "shaun.pan@lovito.com",
         name: "Shaun Pan",
       }),
       isConfigured: () => true,
@@ -161,4 +163,162 @@ test("uses SeaTalk username before numeric employee code", async () => {
   assert.equal(authResponse.body.user.isAdmin, true);
   assert.equal(initResponse.body.config.systemUsername, "shaun.pan");
   assert.equal(initResponse.body.config.canToggleDag, true);
+});
+
+test("requires a valid email containing lovito, not a matching name or username", () => {
+  for (const email of [
+    "yona.zhu@lovitomobile-external.com",
+    "shaun.pan@lovito.com",
+    "  SHAUN.PAN@LOVITO.COM  ",
+  ]) {
+    assert.equal(hasLovitoEmail({ email }), true, email);
+  }
+  for (const email of [undefined, null, "", "user@example.com", "lovito", "a@@lovito.com"]) {
+    assert.equal(
+      hasLovitoEmail({ email, username: "lovito", name: "Lovito" }),
+      false,
+      String(email),
+    );
+  }
+  assert.equal(hasLovitoEmail(null), false);
+});
+
+test("allows verified Lovito and Lovito external SeaTalk emails", async (t) => {
+  for (const email of [
+    "yona.zhu@lovitomobile-external.com",
+    "shaun.pan@lovito.com",
+    "SHAUN.PAN@LOVITO.COM",
+  ]) {
+    await t.test(email, async () => {
+      const app = await createApp({
+        config: testConfig({ allowDevAuth: false }),
+        seatalkAuth: {
+          isConfigured: () => true,
+          verifySSOToken: async () => ({ employeeCode: "user", email }),
+        },
+        airflowClientFactory: () => mockAirflowClient(),
+      });
+      const agent = request.agent(app);
+      await agent.post("/api/auth/seatalk").send({ ssoToken: "verified-token" }).expect(200);
+      const status = await agent.get("/api/auth/status").expect(200);
+      assert.equal(status.body.authenticated, true);
+      await agent.get("/api/init").expect(200);
+      await agent.get("/api/airflow/dags").expect(200);
+    });
+  }
+});
+
+test("rejects disallowed SeaTalk emails even for admins and ignores client-provided email", async (t) => {
+  for (const email of ["user@example.com", undefined, "", "not-an-email-lovito"]) {
+    await t.test(String(email), async () => {
+      let clientCreated = false;
+      const app = await createApp({
+        config: testConfig({ admins: ["admin"], allowDevAuth: false }),
+        seatalkAuth: {
+          isConfigured: () => true,
+          verifySSOToken: async () => ({ employeeCode: "admin", email }),
+        },
+        airflowClientFactory: () => {
+          clientCreated = true;
+          return mockAirflowClient();
+        },
+      });
+      const agent = request.agent(app);
+      const response = await agent.post("/api/auth/seatalk").send({
+        ssoToken: "verified-token",
+        email: "shaun.pan@lovito.com",
+      }).expect(403);
+      assert.equal(response.body.error, "EMAIL_NOT_ALLOWED");
+      const status = await agent.get("/api/auth/status").expect(200);
+      assert.equal(status.body.authenticated, false);
+      assert.equal(status.body.user, null);
+      await agent.get("/api/init").expect(401);
+      await agent.get("/api/airflow/dags").expect(401);
+      assert.equal(clientCreated, false);
+    });
+  }
+});
+
+test("development auth cannot bypass the Lovito email restriction", async () => {
+  const config = testConfig({ admins: ["dev"] });
+  config.auth.devUser.email = "dev@example.com";
+  const app = await createApp({
+    config,
+    airflowClientFactory: () => mockAirflowClient(),
+  });
+  const agent = request.agent(app);
+  const response = await agent.post("/api/auth/dev")
+    .send({ email: "dev@lovito.com" }).expect(403);
+  assert.equal(response.body.error, "EMAIL_NOT_ALLOWED");
+  await agent.get("/api/init").expect(401);
+});
+
+test("rechecks legacy sessions before any API data or operation is accessible", async (t) => {
+  let clientCreated = false;
+  const app = await createApp({
+    config: testConfig({ admins: ["dev"] }),
+    airflowClientFactory: () => {
+      clientCreated = true;
+      return mockAirflowClient();
+    },
+  });
+  // Test-only route simulating a session issued before email checks existed.
+  app.post("/__test__/legacy-session", (req, res) => {
+    req.session.user = { employeeCode: "dev", email: req.body.email };
+    req.session.viewState = { privateValue: "must-not-be-returned" };
+    res.sendStatus(200);
+  });
+  const routes = [
+    ["get", "/api/auth/status"],
+    ["get", "/api/init"],
+    ["get", "/api/airflow/dags"],
+    ["get", "/api/airflow/dags/demo/code"],
+    ["get", "/api/airflow/logs"],
+    ["get", "/api/state"],
+    ["post", "/api/reload-dag-conf-mapping"],
+    ["post", "/api/airflow/dags/demo/dag-runs"],
+    ["patch", "/api/airflow/dags/demo/paused"],
+    ["post", "/api/airflow/tasks/terminate"],
+  ];
+  for (const [method, route] of routes) {
+    await t.test(`${method.toUpperCase()} ${route}`, async () => {
+      const agent = request.agent(app);
+      await agent.post("/__test__/legacy-session")
+        .send({ email: "old@example.com" }).expect(200);
+      const response = await agent[method](route).expect(403);
+      assert.equal(response.body.error, "EMAIL_NOT_ALLOWED");
+      assert.equal(response.text.includes("must-not-be-returned"), false);
+      const status = await agent.get("/api/auth/status").expect(200);
+      assert.equal(status.body.authenticated, false);
+    });
+  }
+  const missingEmailAgent = request.agent(app);
+  await missingEmailAgent.post("/__test__/legacy-session").send({}).expect(200);
+  await missingEmailAgent.get("/api/init").expect(403);
+  assert.equal(clientCreated, false);
+});
+
+test("DAG listing applies Owner regex and returns 400 for an invalid pattern", async () => {
+  const config = testConfig();
+  const client = new AirflowClient(config.airflow);
+  client.apiGetPaginated = async () => ({
+    total_entries: 3,
+    dags: [
+      { dag_id: "a", owners: ["Shaun"] },
+      { dag_id: "b", owners: ["Yona"] },
+      { dag_id: "c", owners: ["Other"] },
+    ],
+  });
+  const app = await createApp({ config, airflowClientFactory: () => client });
+  const agent = request.agent(app);
+  await agent.post("/api/auth/dev").expect(200);
+  const response = await agent.get("/api/airflow/dags")
+    .query({ owner: "^(shaun|yona)$" }).expect(200);
+  assert.deepEqual(response.body.dags.map((dag) => dag.dag_id), ["a", "b"]);
+  const unfiltered = await agent.get("/api/airflow/dags")
+    .query({ owner: "" }).expect(200);
+  assert.equal(unfiltered.body.dags.length, 3);
+  const invalid = await agent.get("/api/airflow/dags")
+    .query({ owner: "[" }).expect(400);
+  assert.equal(invalid.body.error, "INVALID_OWNER_REGEX");
 });

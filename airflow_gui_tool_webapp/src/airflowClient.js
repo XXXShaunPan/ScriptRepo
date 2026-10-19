@@ -410,6 +410,24 @@ class AirflowClient {
   }
 
   async listDags(owner = this.owner) {
+    const ownerFilter = String(owner || "").trim();
+    let ownerPattern = null;
+    if (ownerFilter) {
+      // Bare patterns keep the previous case-insensitive matching behavior.
+      const literal = ownerFilter.match(/^\/([\s\S]*)\/([a-z]*)$/i);
+      try {
+        ownerPattern = new RegExp(
+          literal ? literal[1] : ownerFilter,
+          literal ? literal[2] : "i",
+        );
+      } catch {
+        const error = new Error("Owner 正则表达式无效，请检查筛选条件。");
+        error.status = 400;
+        error.code = "INVALID_OWNER_REGEX";
+        throw error;
+      }
+    }
+
     const data = await this.apiGetPaginated(
       "/api/v1/dags",
       {
@@ -417,17 +435,15 @@ class AirflowClient {
       },
       "dags",
     );
-    const ownerNeedle = String(owner || "").toLowerCase();
     const dags = (data.dags || [])
       .map((dag) => this.normalizeDag(dag))
       .filter(
         (dag) =>
-          !ownerNeedle ||
+          !ownerPattern ||
           dag.owners.some((item) => {
-            const normalized = item.toLowerCase();
-            return (
-              normalized === ownerNeedle || normalized.includes(ownerNeedle)
-            );
+            // /g and /y patterns must not carry lastIndex across owners/DAGs.
+            ownerPattern.lastIndex = 0;
+            return ownerPattern.test(item);
           }),
       )
       .sort((a, b) => a.dag_id.localeCompare(b.dag_id));

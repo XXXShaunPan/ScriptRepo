@@ -52,7 +52,9 @@
         <path d="M12 8h.01" />
       </symbol>
       <symbol id="icon-alert-triangle" viewBox="0 0 24 24">
-        <path d="m21.73 18-8-14a2 2 0 0 0-3.46 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" />
+        <path
+          d="m21.73 18-8-14a2 2 0 0 0-3.46 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"
+        />
         <path d="M12 9v4" />
         <path d="M12 17h.01" />
       </symbol>
@@ -76,7 +78,23 @@
       </symbol>
     </svg>
 
-    <div class="app-shell">
+    <section
+      id="accessDeniedView"
+      class="access-denied-view"
+      role="alert"
+      tabindex="-1"
+      hidden
+    >
+      <div class="access-denied-card">
+        <h1>访问受限</h1>
+        <p id="accessDeniedMessage">
+          仅允许邮箱包含 lovito 的用户查看任务中心。
+        </p>
+        <p>请使用符合条件的 SeaTalk 账号重新打开。</p>
+      </div>
+    </section>
+
+    <div id="appShell" class="app-shell">
       <header class="topbar">
         <div class="topbar-primary">
           <div class="brand-area">
@@ -150,12 +168,15 @@
             <span id="connectionText" class="connection-status">连接中</span>
           </div>
           <label class="inline-field">
-            <span>Owner</span>
+            <span>Filter</span>
             <input
               id="ownerInput"
               type="text"
               value="Shaun"
               autocomplete="off"
+              placeholder="Owner 正则，如 Shaun|Yona"
+              title="Owner 支持正则表达式，如 Shaun|Yona、^Shaun$ 或 /shaun/i；留空显示全部"
+              aria-label="Owner 筛选（支持正则表达式）"
             />
           </label>
         </div>
@@ -163,7 +184,9 @@
 
       <nav id="dagCategoryBar" class="category-bar" aria-label="DAG 分类"></nav>
       <nav id="mobileViewBar" class="mobile-view-bar" aria-label="移动端视图">
-        <button type="button" class="active" data-mobile-view="dag">DAGs</button>
+        <button type="button" class="active" data-mobile-view="dag">
+          DAGs
+        </button>
         <button type="button" data-mobile-view="detail">Runs</button>
         <button type="button" data-mobile-view="log">Logs</button>
       </nav>

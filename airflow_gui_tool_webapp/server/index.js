@@ -6,8 +6,24 @@ const session = require("express-session");
 const config = require("../src/config");
 const { AirflowClient } = require("../src/airflowClient");
 const stateStore = require("../src/stateStore");
-const { SeaTalkAuth, isAdminUser, publicUser } = require("./seatalkAuth");
+const {
+  SeaTalkAuth,
+  hasLovitoEmail,
+  isAdminUser,
+  publicUser,
+} = require("./seatalkAuth");
 const packageJson = require("../package.json");
+const SESSION_COOKIE_NAME = "lovito_task_hub.sid";
+
+function rejectEmailAccess(req, res) {
+  req.session.destroy(() => {
+    res.clearCookie(SESSION_COOKIE_NAME);
+    res.status(403).json({
+      error: "EMAIL_NOT_ALLOWED",
+      message: "访问受限：仅允许邮箱包含 lovito 的用户查看任务中心。",
+    });
+  });
+}
 
 function safeFilePart(value) {
   return (
@@ -166,7 +182,7 @@ async function createApp(options = {}) {
   app.use(express.json({ limit: "2mb" }));
   app.use(
     session({
-      name: "lovito_task_hub.sid",
+      name: SESSION_COOKIE_NAME,
       secret: appConfig.auth.sessionSecret,
       resave: false,
       saveUninitialized: false,
@@ -178,6 +194,15 @@ async function createApp(options = {}) {
       },
     }),
   );
+
+  // Recheck existing sessions too, including sessions created before this rule.
+  app.use("/api", (req, res, next) => {
+    if (req.session.user && !hasLovitoEmail(req.session.user)) {
+      rejectEmailAccess(req, res);
+      return;
+    }
+    next();
+  });
 
   app.get("/api/auth/status", (req, res) => {
     res.json({
@@ -198,10 +223,15 @@ async function createApp(options = {}) {
         });
         return;
       }
-      req.session.user = {
+      const user = {
         ...appConfig.auth.devUser,
         employeeCode: String(appConfig.auth.devUser.employeeCode || "dev"),
       };
+      if (!hasLovitoEmail(user)) {
+        rejectEmailAccess(req, res);
+        return;
+      }
+      req.session.user = user;
       req.session.authMode = "dev";
       res.json({
         user: publicUser(
@@ -216,6 +246,10 @@ async function createApp(options = {}) {
     "/api/auth/seatalk",
     asyncHandler(async (req, res) => {
       const profile = await seatalkAuth.verifySSOToken(req.body?.ssoToken);
+      if (!hasLovitoEmail(profile)) {
+        rejectEmailAccess(req, res);
+        return;
+      }
       req.session.user = profile;
       req.session.authMode = "seatalk";
       res.json({
