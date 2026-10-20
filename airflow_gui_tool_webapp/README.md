@@ -47,6 +47,21 @@ AIRFLOW_ACTIVE_SERVICE_ID=main
 
 Deploy the Node/Express app to an environment that can reach Airflow and `https://openapi.seatalk.io`, then configure the SeaTalk WebApp URL to the deployed HTTPS URL.
 
+### Multiple SeaTalk Apps
+
+Keep the existing `SEATALK_APP_ID` / `SEATALK_APP_SECRET` unchanged. Add extra apps in the server-only `.env.local` file (ignored by Git):
+
+```env
+SEATALK_APPS=[{"appId":"SECOND_APP_ID","appSecret":"SECOND_APP_SECRET"}]
+```
+
+- The legacy pair is tried first, followed by `SEATALK_APPS` in order. A rejected token or unavailable app does not prevent trying the other configured apps. Each app has its own Access Token cache; concurrent refreshes for the same app are shared.
+- Both apps can point to the same deployed WebApp URL. The frontend continues to use `getSSOToken()`; it does not receive App Secrets or choose which credentials the server trusts.
+- The existing `lovito` email restriction and admin rules apply to both apps. Session cookies and UI behavior are unchanged.
+- `SEATALK_APPS` must be a JSON array of non-empty `appId` / `appSecret` pairs, without duplicate IDs (including the legacy pair). Invalid configuration stops startup without printing secrets.
+- File priority is `.env` < `.env.local` < `AIRFLOW_WEBAPP_ENV_PATH`. Existing process environment variables take priority over all files. Copy the private configuration to the deployment environment (or set the equivalent environment variable) and restart the Node service after changes. Do not commit real credentials.
+- `SEATALK_REQUEST_TIMEOUT_MS` optionally sets the per-request timeout (default: 10000 ms). Configuring only `SEATALK_APPS` disables implicit development auth, just like configuring a legacy app.
+
 ## Scripts
 
 - `npm run dev`: start local Express server.

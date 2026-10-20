@@ -104,7 +104,7 @@ function activeServiceId(appConfig, req) {
   return req.session.airflowServiceId || appConfig.defaultAirflowServiceId;
 }
 
-function publicConfig(appConfig, dagConfFieldMapping, req, getClient) {
+function publicConfig(appConfig, dagConfFieldMapping, req, getClient, seatalkAuth) {
   const service = findAirflowService(
     appConfig,
     activeServiceId(appConfig, req),
@@ -134,9 +134,7 @@ function publicConfig(appConfig, dagConfFieldMapping, req, getClient) {
     defaultServiceId: appConfig.defaultAirflowServiceId,
     authUser: user,
     seatalk: {
-      configured: Boolean(
-        appConfig.seatalk.appId && appConfig.seatalk.appSecret,
-      ),
+      configured: seatalkAuth.isConfigured(),
       devAuthAvailable: Boolean(appConfig.auth.allowDevAuth),
     },
   };
@@ -269,7 +267,9 @@ async function createApp(options = {}) {
     requireAuth,
     asyncHandler(async (req, res) => {
       res.json({
-        config: publicConfig(appConfig, dagConfFieldMapping, req, getClient),
+        config: publicConfig(
+          appConfig, dagConfFieldMapping, req, getClient, seatalkAuth,
+        ),
         state: stateStore.readState(req.session),
       });
     }),
@@ -292,7 +292,9 @@ async function createApp(options = {}) {
       req.session.airflowServiceId = service.id;
       stateStore.savePatch(req.session, { airflowServiceId: service.id });
       res.json({
-        config: publicConfig(appConfig, dagConfFieldMapping, req, getClient),
+        config: publicConfig(
+          appConfig, dagConfFieldMapping, req, getClient, seatalkAuth,
+        ),
       });
     }),
   );

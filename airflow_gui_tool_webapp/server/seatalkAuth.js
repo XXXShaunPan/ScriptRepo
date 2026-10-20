@@ -1,4 +1,8 @@
-class SeaTalkAuth {
+function authError(status, code, message) {
+  return Object.assign(new Error(message), { status, code });
+}
+
+class SeaTalkAppAuth {
   constructor(seatalkConfig = {}) {
     this.appId = seatalkConfig.appId || "";
     this.appSecret = seatalkConfig.appSecret || "";
@@ -7,6 +11,8 @@ class SeaTalkAuth {
     ).replace(/\/+$/, "");
     this.appAccessToken = "";
     this.appAccessTokenExpiresAt = 0;
+    this.appAccessTokenPromise = null;
+    this.requestTimeoutMs = seatalkConfig.requestTimeoutMs || 10000;
   }
 
   isConfigured() {
@@ -14,23 +20,32 @@ class SeaTalkAuth {
   }
 
   async postJson(url, body, headers = {}) {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/json",
-        ...headers,
-      },
-      body: JSON.stringify(body),
-    });
-    const text = await response.text();
-    let data = {};
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.requestTimeoutMs);
     try {
-      data = text ? JSON.parse(text) : {};
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          ...headers,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const text = await response.text();
+      let data = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        // A failed response body may contain credentials; do not retain it.
+      }
+      return { response, data };
     } catch {
-      data = { raw: text };
+      throw authError(502, "SEATALK_UNAVAILABLE", "SeaTalk 认证服务暂时不可用，请稍后重试。");
+    } finally {
+      clearTimeout(timeout);
     }
-    return { response, data };
   }
 
   async getAppAccessToken() {
@@ -41,6 +56,15 @@ class SeaTalkAuth {
       return this.appAccessToken;
     }
 
+    if (!this.appAccessTokenPromise) {
+      this.appAccessTokenPromise = this.requestAppAccessToken().finally(() => {
+        this.appAccessTokenPromise = null;
+      });
+    }
+    return this.appAccessTokenPromise;
+  }
+
+  async requestAppAccessToken() {
     const { response, data } = await this.postJson(
       `${this.apiBaseUrl}/auth/app_access_token`,
       {
@@ -50,8 +74,10 @@ class SeaTalkAuth {
     );
 
     if (!response.ok || Number(data.code || 0) !== 0 || !data.app_access_token) {
-      throw new Error(
-        `SeaTalk app access token request failed (${response.status})`,
+      throw authError(
+        502,
+        "SEATALK_UNAVAILABLE",
+        "SeaTalk App 认证失败，请检查服务端配置。",
       );
     }
 
@@ -88,22 +114,31 @@ class SeaTalkAuth {
       },
     ];
 
-    const failures = [];
+    let unavailable = false;
     for (const attempt of attempts) {
       const { response, data } = await this.postJson(
         attempt.url,
         { token },
         attempt.headers,
       );
-      if (response.ok && Number(data.code || 0) === 0 && data.profile) {
-        logSsoData(data);
+      if (
+        response.ok &&
+        Number(data.code || 0) === 0 &&
+        data.profile &&
+        typeof data.profile === "object" &&
+        !Array.isArray(data.profile)
+      ) {
         return this.normalizeProfile(data.profile);
       }
-      failures.push(data.errMsg || data.message || response.statusText);
+      unavailable ||= response.status >= 500 || response.status === 429;
     }
 
-    throw new Error(
-      `SeaTalk SSO token verification failed: ${failures.filter(Boolean).join("; ") || "unknown error"}`,
+    throw authError(
+      unavailable ? 502 : 401,
+      unavailable ? "SEATALK_UNAVAILABLE" : "INVALID_SEATALK_SSO_TOKEN",
+      unavailable
+        ? "SeaTalk 认证服务暂时不可用，请稍后重试。"
+        : "SeaTalk 登录验证未通过，请从已配置的 App 重新打开。",
     );
   }
 
@@ -144,6 +179,53 @@ class SeaTalkAuth {
   }
 }
 
+class SeaTalkAuth {
+  constructor(seatalkConfig = {}) {
+    const apps = seatalkConfig.apps?.length
+      ? seatalkConfig.apps
+      : [seatalkConfig];
+    this.clients = apps
+      .filter((app) => app.appId && app.appSecret)
+      .map((app) => new SeaTalkAppAuth({
+        apiBaseUrl: seatalkConfig.apiBaseUrl,
+        requestTimeoutMs: seatalkConfig.requestTimeoutMs,
+        appId: app.appId,
+        appSecret: app.appSecret,
+      }));
+  }
+
+  isConfigured() {
+    return this.clients.length > 0;
+  }
+
+  async verifySSOToken(ssoToken) {
+    const token = String(ssoToken || "").trim();
+    if (!token) {
+      throw authError(400, "MISSING_SEATALK_SSO_TOKEN", "缺少 SeaTalk SSO Token。");
+    }
+    if (!this.isConfigured()) {
+      throw authError(503, "SEATALK_NOT_CONFIGURED", "服务端尚未配置 SeaTalk SSO。");
+    }
+    let unavailable = false;
+    for (const client of this.clients) {
+      try {
+        const user = await client.verifySSOToken(token);
+        // Keep the verified source on the server; publicUser omits this field.
+        return { ...user, seatalkAppId: client.appId };
+      } catch (error) {
+        unavailable ||= error.code !== "INVALID_SEATALK_SSO_TOKEN";
+      }
+    }
+    throw authError(
+      unavailable ? 502 : 401,
+      unavailable ? "SEATALK_UNAVAILABLE" : "INVALID_SEATALK_SSO_TOKEN",
+      unavailable
+        ? "SeaTalk 认证服务暂时不可用，请稍后重试。"
+        : "SeaTalk 登录验证未通过，请从已配置的 App 重新打开。",
+    );
+  }
+}
+
 function normalizeIdentity(value) {
   return String(value || "").trim();
 }
@@ -178,32 +260,6 @@ function userIdentityCandidates(user = {}) {
   ]
     .map(identityKey)
     .filter(Boolean);
-}
-
-function redactForLog(value) {
-  if (Array.isArray(value)) {
-    return value.map(redactForLog);
-  }
-  if (!value || typeof value !== "object") {
-    return value;
-  }
-  return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [
-      key,
-      /token|secret|password/i.test(key) ? "[redacted]" : redactForLog(item),
-    ]),
-  );
-}
-
-function logSsoData(data) {
-  try {
-    console.info(
-      "[SeaTalk SSO] verify response:",
-      JSON.stringify(redactForLog(data), null, 2),
-    );
-  } catch {
-    console.info("[SeaTalk SSO] verify response:", data);
-  }
 }
 
 function isAdminUser(user, adminEmployeeCodes = []) {

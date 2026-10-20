@@ -75,6 +75,12 @@ function envFileCandidates(fileName) {
   const candidates = [
     path.join(__dirname, "..", fileName),
     path.join(process.cwd(), fileName),
+    ...(fileName === ".env"
+      ? [
+          path.join(__dirname, "..", ".env.local"),
+          path.join(process.cwd(), ".env.local"),
+        ]
+      : []),
     explicitPath || "",
   ];
   return [
@@ -118,6 +124,50 @@ function splitCsv(value) {
     .split(",")
     .map((item) => item.trim())
     .filter(Boolean);
+}
+
+function parseSeaTalkApps(env = process.env) {
+  const apps = [];
+  const seen = new Set();
+  function addApp(app) {
+    if (
+      !app ||
+      typeof app.appId !== "string" ||
+      typeof app.appSecret !== "string" ||
+      !app.appId.trim() ||
+      !app.appSecret.trim()
+    ) {
+      throw new Error("Each SeaTalk app requires a non-empty appId and appSecret");
+    }
+    const appId = app.appId.trim();
+    if (seen.has(appId)) {
+      throw new Error("Duplicate SeaTalk appId in configuration");
+    }
+    seen.add(appId);
+    apps.push({ appId, appSecret: app.appSecret.trim() });
+  }
+
+  const appId = String(env.SEATALK_APP_ID || "").trim();
+  const appSecret = String(env.SEATALK_APP_SECRET || "").trim();
+  if (appId || appSecret) {
+    addApp({ appId, appSecret });
+  }
+
+  const rawApps = String(env.SEATALK_APPS || "").trim();
+  if (rawApps) {
+    let parsed;
+    try {
+      parsed = JSON.parse(rawApps);
+    } catch {
+      // JSON parse errors can contain the secret; never include the raw input.
+      throw new Error("SEATALK_APPS must be a JSON array of appId/appSecret pairs");
+    }
+    if (!Array.isArray(parsed)) {
+      throw new Error("SEATALK_APPS must be a JSON array of appId/appSecret pairs");
+    }
+    parsed.forEach(addApp);
+  }
+  return apps;
 }
 
 function normalizeBaseUrl(baseUrl) {
@@ -352,6 +402,7 @@ const dataDir = path.resolve(
 );
 const adminEmployeeCodes = splitCsv(process.env.SEATALK_ADMIN_EMPLOYEE_CODES);
 const nodeEnv = process.env.NODE_ENV || "development";
+const seatalkApps = parseSeaTalkApps();
 
 module.exports = {
   app: {
@@ -368,7 +419,7 @@ module.exports = {
       (nodeEnv === "production" ? "" : "dev-airflow-webapp-session-secret"),
     allowDevAuth: parseBoolean(
       process.env.ALLOW_DEV_AUTH,
-      nodeEnv !== "production" && !process.env.SEATALK_APP_SECRET,
+      nodeEnv !== "production" && seatalkApps.length === 0,
     ),
     devUser: {
       employeeCode: process.env.DEV_USER_EMPLOYEE_CODE || os.userInfo().username,
@@ -379,8 +430,13 @@ module.exports = {
   seatalk: {
     appId: process.env.SEATALK_APP_ID || "",
     appSecret: process.env.SEATALK_APP_SECRET || "",
+    apps: seatalkApps,
     apiBaseUrl: normalizeBaseUrl(
       process.env.SEATALK_API_BASE_URL || "https://openapi.seatalk.io",
+    ),
+    requestTimeoutMs: parsePositiveNumber(
+      process.env.SEATALK_REQUEST_TIMEOUT_MS,
+      10000,
     ),
     adminEmployeeCodes,
   },
@@ -391,6 +447,7 @@ module.exports = {
   cookieDir: path.join(dataDir, "airflow-cookies"),
   loadDagConfFieldMapping,
   parseEnvContent,
+  parseSeaTalkApps,
   parseAirflowServices,
   normalizeAirflowService,
   parseDagConfMappingFromEnv,

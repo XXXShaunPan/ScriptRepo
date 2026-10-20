@@ -4,7 +4,7 @@ const path = require("node:path");
 const test = require("node:test");
 const request = require("supertest");
 const { createApp } = require("../server/index");
-const { hasLovitoEmail } = require("../server/seatalkAuth");
+const { SeaTalkAuth, hasLovitoEmail } = require("../server/seatalkAuth");
 const { AirflowClient } = require("../src/airflowClient");
 const {
   parseEnvContent,
@@ -321,4 +321,58 @@ test("DAG listing applies Owner regex and returns 400 for an invalid pattern", a
   const invalid = await agent.get("/api/airflow/dags")
     .query({ owner: "[" }).expect(400);
   assert.equal(invalid.body.error, "INVALID_OWNER_REGEX");
+});
+
+test("both SeaTalk Apps can authenticate while credentials stay server-only", async (t) => {
+  const config = testConfig({ allowDevAuth: false });
+  config.seatalk.apps = [
+    { appId: "first", appSecret: "first-server-only-secret" },
+    { appId: "second", appSecret: "second-server-only-secret" },
+  ];
+  t.mock.method(global, "fetch", async (url, options) => {
+    const body = JSON.parse(options.body);
+    const data = url.endsWith("/auth/app_access_token")
+      ? { code: 0, app_access_token: `${body.app_id}-access` }
+      : options.headers.Authorization === `Bearer ${body.token}-access`
+        ? { code: 0, profile: { employee_code: "user", email: "user@lovito.com" } }
+        : { code: 1, message: "Wrong app" };
+    return { ok: true, status: 200, text: async () => JSON.stringify(data) };
+  });
+  const app = await createApp({ config, airflowClientFactory: () => mockAirflowClient() });
+  for (const appId of ["first", "second"]) {
+    const agent = request.agent(app);
+    const status = await agent.get("/api/auth/status").expect(200);
+    assert.equal(status.body.seatalkConfigured, true);
+    const login = await agent.post("/api/auth/seatalk").send({ ssoToken: appId }).expect(200);
+    const init = await agent.get("/api/init").expect(200);
+    assert.equal(init.body.config.seatalk.configured, true);
+    for (const response of [status, login, init]) {
+      for (const secret of config.seatalk.apps.map((item) => item.appSecret)) {
+        assert.equal(response.text.includes(secret), false);
+      }
+      assert.equal(response.text.includes("seatalkAppId"), false);
+      assert.equal(response.text.includes("-access"), false);
+    }
+  }
+});
+
+test("a verified second-App profile still requires a Lovito email", async () => {
+  const config = testConfig({ admins: ["admin"], allowDevAuth: false });
+  const seatalkAuth = new SeaTalkAuth({ apps: [
+    { appId: "first", appSecret: "fixture-first" },
+    { appId: "second", appSecret: "fixture-second" },
+  ] });
+  seatalkAuth.clients[0].verifySSOToken = async () => {
+    throw Object.assign(new Error("Wrong app"), { code: "INVALID_SEATALK_SSO_TOKEN" });
+  };
+  seatalkAuth.clients[1].verifySSOToken = async () => ({ employeeCode: "admin", email: "admin@example.com" });
+  const app = await createApp({ config, seatalkAuth, airflowClientFactory: () => {
+    assert.fail("Denied users must not reach Airflow");
+  } });
+  const agent = request.agent(app);
+  const login = await agent.post("/api/auth/seatalk").send({
+    ssoToken: "fixture-second-app-token", email: "admin@lovito.com",
+  }).expect(403);
+  assert.equal(login.body.error, "EMAIL_NOT_ALLOWED");
+  await agent.get("/api/init").expect(401);
 });
