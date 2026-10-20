@@ -55,12 +55,21 @@ Keep the existing `SEATALK_APP_ID` / `SEATALK_APP_SECRET` unchanged. Add extra a
 SEATALK_APPS=[{"appId":"SECOND_APP_ID","appSecret":"SECOND_APP_SECRET"}]
 ```
 
-- The legacy pair is tried first, followed by `SEATALK_APPS` in order. A rejected token or unavailable app does not prevent trying the other configured apps. Each app has its own Access Token cache; concurrent refreshes for the same app are shared.
-- Both apps can point to the same deployed WebApp URL. The frontend continues to use `getSSOToken()`; it does not receive App Secrets or choose which credentials the server trusts.
+- The legacy pair is tried first, followed by `SEATALK_APPS` in order. The browser calls `getSSOToken()` separately for each candidate and sends that token with a one-based `appIndex`. The server validates that index against its configured list and verifies the token with only that app. A token is never reused across apps. Each app has its own Access Token cache; concurrent refreshes for the same app are shared.
+- Both apps can point to the same deployed WebApp URL. The frontend receives only the configured app count, not App IDs or Secrets. It cannot supply new credentials or bypass official token verification.
+- For a single verification without probing other apps, optionally add `?seatalkApp=1` to the first Workspace app's URL and `?seatalkApp=2` to the second (following configured credential order). This pins the selected configured app; failure never falls back to a different one. If the native SDK returns a previously used token during automatic selection, the browser stops instead of replaying it and suggests using a pinned entry.
 - The existing `lovito` email restriction and admin rules apply to both apps. Session cookies and UI behavior are unchanged.
 - `SEATALK_APPS` must be a JSON array of non-empty `appId` / `appSecret` pairs, without duplicate IDs (including the legacy pair). Invalid configuration stops startup without printing secrets.
 - File priority is `.env` < `.env.local` < `AIRFLOW_WEBAPP_ENV_PATH`. Existing process environment variables take priority over all files. Copy the private configuration to the deployment environment (or set the equivalent environment variable) and restart the Node service after changes. Do not commit real credentials.
 - `SEATALK_REQUEST_TIMEOUT_MS` optionally sets the per-request timeout (default: 10000 ms). Configuring only `SEATALK_APPS` disables implicit development auth, just like configuring a legacy app.
+
+### Troubleshooting SeaTalk SSO
+
+- On startup, `SeaTalk SSO configured apps: N` shows how many credential pairs the running process loaded. You can place both apps in `SEATALK_APPS` inside `.env.local`; remove the legacy pair if it duplicates a listed app.
+- `INVALID_SEATALK_SSO_TOKEN` means verification failed before the Lovito email check. The server logs one `[SeaTalk SSO] authentication failed` JSON line with each app's ordinal, stage, HTTP status and provider error code. It never logs App IDs, secrets, Access Tokens, SSO Tokens, profiles or raw provider messages. The HTTP response does not expose these diagnostics.
+- SeaTalk provider code `100` means an App Access Token was rejected; the server refreshes that app's cached token once. Verification rejections such as `2000` and `2002` immediately end that candidate. The browser requests a new SSO Token before trying the next app. Verification uses only the Bearer header, never query-string or unauthenticated fallback. A Lovito email rejection still ends the login flow immediately.
+- Deploy `public/index.html` and `public/apiClient.js` together with the authentication server changes. The versioned script URL and non-cacheable auth status avoid using the old flow from WebView cache. For multiple apps, a request without `appIndex` is rejected with `SEATALK_APP_SELECTION_REQUIRED` so an outdated frontend cannot replay one token across all apps. Single-app callers remain compatible without an explicit index.
+- If the current page still fails after a restart, close the WebApp and reopen it from the intended SeaTalk Workspace app to request a fresh SSO Token. Share only the sanitized diagnostic line, not any credentials or tokens.
 
 ## Scripts
 

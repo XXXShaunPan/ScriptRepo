@@ -4,7 +4,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-function browserFixture({ width = 1600, height = 900, fetch } = {}) {
+function browserFixture({ width = 1600, height = 900, fetch, seatalkSdk, search = "" } = {}) {
   const nodes = new Map();
   const listeners = new Map();
   const clearedIntervals = [];
@@ -25,6 +25,8 @@ function browserFixture({ width = 1600, height = 900, fetch } = {}) {
     return nodes.get(id);
   }
   const window = {
+    st: seatalkSdk,
+    location: { search },
     innerWidth: width,
     innerHeight: height,
     matchMedia: () => ({ matches: window.innerWidth <= 900 }),
@@ -171,4 +173,199 @@ test("clearing the Owner filter sends an explicit empty query instead of restori
   });
   await fixture.window.airflowApp.listDags("");
   assert.deepEqual(calls, ["/api/auth/status", "/api/airflow/dags?owner="]);
+});
+
+function jsonResponse(data, status = 200) {
+  return { ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(data) };
+}
+
+test("each app candidate gets a fresh SDK token after a consuming 2002 rejection", async () => {
+  let sdkCalls = 0;
+  const unusedTokens = new Set();
+  const loginBodies = [];
+  const fixture = browserFixture({
+    seatalkSdk: {
+      clientInfo: { app: "SeaTalk" },
+      getSSOToken: async () => {
+        const token = `one-use-token-${++sdkCalls}`;
+        unusedTokens.add(token);
+        return token;
+      },
+    },
+    fetch: async (url, options) => {
+      if (url === "/api/auth/status") {
+        return jsonResponse({ authenticated: false, seatalkAppCount: 2 });
+      }
+      assert.equal(url, "/api/auth/seatalk");
+      const body = JSON.parse(options.body);
+      loginBodies.push(body);
+      if (!unusedTokens.delete(body.ssoToken)) {
+        return jsonResponse({ error: "INVALID_SEATALK_SSO_TOKEN", message: "provider 2000" }, 401);
+      }
+      if (body.appIndex === 1) {
+        return jsonResponse({ error: "INVALID_SEATALK_SSO_TOKEN", message: "provider 2002" }, 401);
+      }
+      return jsonResponse({ user: { email: "user@lovito.com" } });
+    },
+  });
+  const result = await fixture.window.airflowApp.loginWithSeaTalk();
+  assert.equal(result.authenticated, true);
+  assert.equal(result.user.email, "user@lovito.com");
+  assert.equal(sdkCalls, 2);
+  assert.deepEqual(loginBodies, [
+    { ssoToken: "one-use-token-1", appIndex: 1 },
+    { ssoToken: "one-use-token-2", appIndex: 2 },
+  ]);
+});
+
+test("a successful first app stops SDK requests immediately", async () => {
+  let sdkCalls = 0;
+  const fixture = browserFixture({
+    seatalkSdk: { clientInfo: { app: "seatalk" }, getSSOToken: async () => `fresh-${++sdkCalls}` },
+    fetch: async (url, options) => {
+      if (url === "/api/auth/status") return jsonResponse({ authenticated: false, seatalkAppCount: 2 });
+      assert.equal(JSON.parse(options.body).appIndex, 1);
+      return jsonResponse({ user: { email: "user@lovito.com" } });
+    },
+  });
+  assert.equal((await fixture.window.airflowApp.loginWithSeaTalk()).authenticated, true);
+  assert.equal(sdkCalls, 1);
+});
+
+test("an unavailable app uses a new token for the next candidate, never dev auth", async () => {
+  let sdkCalls = 0;
+  const loginBodies = [];
+  const fixture = browserFixture({
+    seatalkSdk: { clientInfo: { app: "seatalk" }, getSSOToken: async () => `fresh-${++sdkCalls}` },
+    fetch: async (url, options) => {
+      if (url === "/api/auth/status") return jsonResponse({ authenticated: false, seatalkAppCount: 2, devAuthAvailable: true });
+      assert.equal(url, "/api/auth/seatalk");
+      const body = JSON.parse(options.body);
+      loginBodies.push(body);
+      return body.appIndex === 1
+        ? jsonResponse({ error: "SEATALK_UNAVAILABLE", message: "temporarily unavailable" }, 502)
+        : jsonResponse({ user: { email: "user@lovito.com" } });
+    },
+  });
+  assert.equal((await fixture.window.airflowApp.loginWithSeaTalk()).authenticated, true);
+  assert.equal(sdkCalls, 2);
+  assert.notEqual(loginBodies[0].ssoToken, loginBodies[1].ssoToken);
+});
+
+test("Lovito email rejection does not try another app or request another SSO token", async () => {
+  let sdkCalls = 0;
+  const calls = [];
+  const fixture = browserFixture({
+    seatalkSdk: { clientInfo: { app: "seatalk" }, getSSOToken: async () => `fresh-${++sdkCalls}` },
+    fetch: async (url) => {
+      calls.push(url);
+      return url === "/api/auth/status"
+        ? jsonResponse({ authenticated: false, seatalkAppCount: 2, devAuthAvailable: true })
+        : jsonResponse({ error: "EMAIL_NOT_ALLOWED", message: "访问受限" }, 403);
+    },
+  });
+  await fixture.init();
+  assert.equal(sdkCalls, 1);
+  assert.equal(fixture.state.accessDenied, true);
+  assert.deepEqual(calls, ["/api/auth/status", "/api/auth/seatalk"]);
+});
+
+test("invalid SDK token formats fail before the authentication API is called", async () => {
+  for (const token of ["", "  ", { token: "private-token" }]) {
+    const calls = [];
+    const fixture = browserFixture({
+      seatalkSdk: { clientInfo: { app: "seatalk" }, getSSOToken: async () => token },
+      fetch: async (url) => {
+        calls.push(url);
+        return jsonResponse({ authenticated: false, seatalkAppCount: 2 });
+      },
+    });
+    await assert.rejects(fixture.window.airflowApp.loginWithSeaTalk(), /SDK 未返回有效/);
+    assert.deepEqual(calls, ["/api/auth/status"]);
+  }
+});
+
+test("all rejected app candidates are bounded and cannot fall back to development auth", async () => {
+  let sdkCalls = 0;
+  const loginBodies = [];
+  const fixture = browserFixture({
+    seatalkSdk: { clientInfo: { app: "seatalk" }, getSSOToken: async () => `fresh-${++sdkCalls}` },
+    fetch: async (url, options) => {
+      if (url === "/api/auth/status") return jsonResponse({ authenticated: false, seatalkAppCount: 2, devAuthAvailable: true });
+      assert.equal(url, "/api/auth/seatalk");
+      loginBodies.push(JSON.parse(options.body));
+      return jsonResponse({ error: "INVALID_SEATALK_SSO_TOKEN", message: "verification rejected" }, 401);
+    },
+  });
+  await assert.rejects(fixture.window.airflowApp.getInit(), { status: 401 });
+  assert.equal(sdkCalls, 2);
+  assert.deepEqual(loginBodies.map((body) => body.appIndex), [1, 2]);
+  assert.equal(new Set(loginBodies.map((body) => body.ssoToken)).size, 2);
+});
+
+test("a pinned second-app entry verifies it directly using only one fresh token", async () => {
+  let sdkCalls = 0;
+  const fixture = browserFixture({
+    search: "?seatalkApp=2",
+    seatalkSdk: { clientInfo: { app: "seatalk" }, getSSOToken: async () => `fresh-${++sdkCalls}` },
+    fetch: async (url, options) => {
+      if (url === "/api/auth/status") return jsonResponse({ authenticated: false, seatalkAppCount: 2 });
+      assert.equal(url, "/api/auth/seatalk");
+      assert.equal(JSON.parse(options.body).appIndex, 2);
+      return jsonResponse({ user: { email: "user@lovito.com" } });
+    },
+  });
+  assert.equal((await fixture.window.airflowApp.loginWithSeaTalk()).authenticated, true);
+  assert.equal(sdkCalls, 1);
+});
+
+test("invalid pinned app entries stop before requesting an SSO token", async () => {
+  for (const value of ["0", "3", "bad", "", "1.5"]) {
+    let sdkCalls = 0;
+    const fixture = browserFixture({
+      search: `?seatalkApp=${value}`,
+      seatalkSdk: { clientInfo: { app: "seatalk" }, getSSOToken: async () => `fresh-${++sdkCalls}` },
+      fetch: async (url) => {
+        assert.equal(url, "/api/auth/status");
+        return jsonResponse({ authenticated: false, seatalkAppCount: 2 });
+      },
+    });
+    await assert.rejects(fixture.window.airflowApp.loginWithSeaTalk(), /入口参数无效/);
+    assert.equal(sdkCalls, 0);
+  }
+});
+
+test("a repeated SDK token is never submitted to the next app", async () => {
+  let sdkCalls = 0;
+  const loginBodies = [];
+  const fixture = browserFixture({
+    seatalkSdk: { clientInfo: { app: "seatalk" }, getSSOToken: async () => { sdkCalls += 1; return "repeated-token"; } },
+    fetch: async (url, options) => {
+      if (url === "/api/auth/status") return jsonResponse({ authenticated: false, seatalkAppCount: 2, devAuthAvailable: true });
+      assert.equal(url, "/api/auth/seatalk");
+      loginBodies.push(JSON.parse(options.body));
+      return jsonResponse({ error: "INVALID_SEATALK_SSO_TOKEN", message: "verification rejected" }, 401);
+    },
+  });
+  await assert.rejects(fixture.window.airflowApp.loginWithSeaTalk(), /重复返回已使用/);
+  assert.equal(sdkCalls, 2);
+  assert.deepEqual(loginBodies, [{ ssoToken: "repeated-token", appIndex: 1 }]);
+});
+
+test("a pinned failed app cannot fall back to another app or development auth", async () => {
+  let sdkCalls = 0;
+  const loginBodies = [];
+  const fixture = browserFixture({
+    search: "?seatalkApp=1",
+    seatalkSdk: { clientInfo: { app: "seatalk" }, getSSOToken: async () => `fresh-${++sdkCalls}` },
+    fetch: async (url, options) => {
+      if (url === "/api/auth/status") return jsonResponse({ authenticated: false, seatalkAppCount: 2, devAuthAvailable: true });
+      assert.equal(url, "/api/auth/seatalk");
+      loginBodies.push(JSON.parse(options.body));
+      return jsonResponse({ error: "INVALID_SEATALK_SSO_TOKEN", message: "verification rejected" }, 401);
+    },
+  });
+  await assert.rejects(fixture.window.airflowApp.loginWithSeaTalk(), { status: 401 });
+  assert.equal(sdkCalls, 1);
+  assert.equal(loginBodies.length, 1);
 });

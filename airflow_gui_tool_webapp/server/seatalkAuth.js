@@ -1,5 +1,26 @@
-function authError(status, code, message) {
-  return Object.assign(new Error(message), { status, code });
+function authError(status, code, message, authDiagnostics = []) {
+  return Object.assign(new Error(message), { status, code, authDiagnostics });
+}
+
+function providerCode(data) {
+  const value = data?.code;
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+  return typeof value === "string" && /^\d{1,8}$/.test(value)
+    ? Number(value)
+    : null;
+}
+
+function responseDiagnostic(stage, response, data, transport) {
+  // Never copy response messages, profiles, URLs, credentials or tokens to logs.
+  return {
+    stage,
+    ...(transport ? { transport } : {}),
+    httpStatus: response.status,
+    providerCode: providerCode(data),
+    ...(stage === "verify_sso" ? { profileReceived: Boolean(data?.profile) } : {}),
+  };
 }
 
 class SeaTalkAppAuth {
@@ -42,7 +63,16 @@ class SeaTalkAppAuth {
       }
       return { response, data };
     } catch {
-      throw authError(502, "SEATALK_UNAVAILABLE", "SeaTalk 认证服务暂时不可用，请稍后重试。");
+      throw authError(
+        502,
+        "SEATALK_UNAVAILABLE",
+        "SeaTalk 认证服务暂时不可用，请稍后重试。",
+        [{
+          stage: new URL(url).pathname.endsWith("/auth/app_access_token")
+            ? "app_access_token" : "verify_sso",
+          outcome: "network_error",
+        }],
+      );
     } finally {
       clearTimeout(timeout);
     }
@@ -73,11 +103,12 @@ class SeaTalkAppAuth {
       },
     );
 
-    if (!response.ok || Number(data.code || 0) !== 0 || !data.app_access_token) {
+    if (!response.ok || providerCode(data) !== 0 || !data?.app_access_token) {
       throw authError(
         502,
         "SEATALK_UNAVAILABLE",
         "SeaTalk App 认证失败，请检查服务端配置。",
+        [responseDiagnostic("app_access_token", response, data)],
       );
     }
 
@@ -89,56 +120,62 @@ class SeaTalkAppAuth {
     return this.appAccessToken;
   }
 
-  async verifySSOToken(ssoToken) {
+  async verifySSOToken(ssoToken, allowAccessTokenRefresh = true) {
     const token = String(ssoToken || "").trim();
     if (!token) {
       throw new Error("Missing SeaTalk SSO token");
     }
 
     const appAccessToken = await this.getAppAccessToken();
-    const baseVerifyUrl = `${this.apiBaseUrl}/sso/v2/verify`;
-    const verifyWithQuery = new URL(baseVerifyUrl);
-    verifyWithQuery.searchParams.set("app_access_token", appAccessToken);
-    const attempts = [
-      {
-        url: baseVerifyUrl,
-        headers: { Authorization: `Bearer ${appAccessToken}` },
-      },
-      {
-        url: verifyWithQuery.toString(),
-        headers: {},
-      },
-      {
-        url: baseVerifyUrl,
-        headers: {},
-      },
-    ];
-
-    let unavailable = false;
-    for (const attempt of attempts) {
-      const { response, data } = await this.postJson(
-        attempt.url,
-        { token },
-        attempt.headers,
-      );
-      if (
-        response.ok &&
-        Number(data.code || 0) === 0 &&
-        data.profile &&
-        typeof data.profile === "object" &&
-        !Array.isArray(data.profile)
-      ) {
-        return this.normalizeProfile(data.profile);
-      }
-      unavailable ||= response.status >= 500 || response.status === 429;
+    const { response, data } = await this.postJson(
+      `${this.apiBaseUrl}/sso/v2/verify`,
+      { token },
+      { Authorization: `Bearer ${appAccessToken}` },
+    );
+    const code = providerCode(data);
+    const diagnostics = [responseDiagnostic("verify_sso", response, data, "bearer")];
+    if (
+      response.ok &&
+      code === 0 &&
+      data.profile &&
+      typeof data.profile === "object" &&
+      !Array.isArray(data.profile)
+    ) {
+      return this.normalizeProfile(data.profile);
     }
 
+    if (code === 100 && response.status < 500) {
+      // App authentication failed before SSO verification; refresh once for this app.
+      if (allowAccessTokenRefresh) {
+        if (this.appAccessToken === appAccessToken) {
+          this.appAccessToken = "";
+          this.appAccessTokenExpiresAt = 0;
+        }
+        try {
+          return await this.verifySSOToken(token, false);
+        } catch (error) {
+          error.authDiagnostics = [...diagnostics, ...(error.authDiagnostics || [])];
+          throw error;
+        }
+      }
+      throw authError(
+        502,
+        "SEATALK_APP_ACCESS_TOKEN_REJECTED",
+        "SeaTalk 拒绝了服务端 App Access Token，请检查 App 配置。",
+        diagnostics,
+      );
+    }
+
+    // Do not replay an SSO token after code 2002 (or any other verification
+    // rejection). Another candidate must receive a new token from the SDK.
+    const unavailable = response.status >= 500 || response.status === 429;
     throw authError(
       unavailable ? 502 : 401,
       unavailable ? "SEATALK_UNAVAILABLE" : "INVALID_SEATALK_SSO_TOKEN",
       unavailable
         ? "SeaTalk 认证服务暂时不可用，请稍后重试。"
         : "SeaTalk 登录验证未通过，请从已配置的 App 重新打开。",
+      diagnostics,
     );
   }
 
@@ -198,7 +235,11 @@ class SeaTalkAuth {
     return this.clients.length > 0;
   }
 
-  async verifySSOToken(ssoToken) {
+  get configuredAppCount() {
+    return this.clients.length;
+  }
+
+  async verifySSOToken(ssoToken, appIndex) {
     const token = String(ssoToken || "").trim();
     if (!token) {
       throw authError(400, "MISSING_SEATALK_SSO_TOKEN", "缺少 SeaTalk SSO Token。");
@@ -206,23 +247,35 @@ class SeaTalkAuth {
     if (!this.isConfigured()) {
       throw authError(503, "SEATALK_NOT_CONFIGURED", "服务端尚未配置 SeaTalk SSO。");
     }
-    let unavailable = false;
-    for (const client of this.clients) {
-      try {
-        const user = await client.verifySSOToken(token);
-        // Keep the verified source on the server; publicUser omits this field.
-        return { ...user, seatalkAppId: client.appId };
-      } catch (error) {
-        unavailable ||= error.code !== "INVALID_SEATALK_SSO_TOKEN";
-      }
+    if (appIndex === undefined && this.clients.length > 1) {
+      throw authError(
+        400,
+        "SEATALK_APP_SELECTION_REQUIRED",
+        "SeaTalk 登录流程已更新，请刷新页面后从工作区重新打开。",
+      );
     }
-    throw authError(
-      unavailable ? 502 : 401,
-      unavailable ? "SEATALK_UNAVAILABLE" : "INVALID_SEATALK_SSO_TOKEN",
-      unavailable
-        ? "SeaTalk 认证服务暂时不可用，请稍后重试。"
-        : "SeaTalk 登录验证未通过，请从已配置的 App 重新打开。",
-    );
+    const selectedApp = appIndex === undefined ? 1 : appIndex;
+    if (!Number.isInteger(selectedApp) || selectedApp < 1 || selectedApp > this.clients.length) {
+      throw authError(400, "INVALID_SEATALK_APP_INDEX", "SeaTalk App 选择无效，请刷新页面后重试。");
+    }
+    const client = this.clients[selectedApp - 1];
+    try {
+      const user = await client.verifySSOToken(token);
+      // Keep the verified source on the server; publicUser omits this field.
+      return { ...user, seatalkAppId: client.appId };
+    } catch (error) {
+      const unavailable = error.code !== "INVALID_SEATALK_SSO_TOKEN";
+      const diagnostics = (error.authDiagnostics || [{ stage: "unknown" }])
+        .map((detail) => ({ app: selectedApp, ...detail }));
+      throw authError(
+        unavailable ? 502 : 401,
+        unavailable ? "SEATALK_UNAVAILABLE" : "INVALID_SEATALK_SSO_TOKEN",
+        unavailable
+          ? "SeaTalk 认证服务暂时不可用，请稍后重试。"
+          : "SeaTalk 登录验证未通过，请从已配置的 App 重新打开。",
+        diagnostics,
+      );
+    }
   }
 }
 

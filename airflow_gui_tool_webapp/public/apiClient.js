@@ -59,7 +59,7 @@
 
   async function getAuthStatus({ force = false } = {}) {
     if (!authStatus || force) {
-      authStatus = await requestJson("/api/auth/status");
+      authStatus = await requestJson("/api/auth/status", { cache: "no-store" });
     }
     return authStatus;
   }
@@ -73,7 +73,11 @@
     if (!sdk?.getSSOToken) {
       throw new Error("当前页面没有加载 SeaTalk Web SDK");
     }
-    return sdk.getSSOToken();
+    const token = await sdk.getSSOToken();
+    if (typeof token !== "string" || !token.trim()) {
+      throw new Error("SeaTalk SDK 未返回有效的 SSO Token，请关闭页面后从工作区重新打开。");
+    }
+    return token;
   }
 
   async function loginWithSeaTalk() {
@@ -83,18 +87,53 @@
     }
 
     if (isSeaTalkRuntime()) {
-      const ssoToken = await getSeaTalkToken();
-      const result = await requestJson("/api/auth/seatalk", {
-        method: "POST",
-        body: { ssoToken },
-      });
-      authStatus = {
-        authenticated: true,
-        user: result.user,
-        seatalkConfigured: true,
-        devAuthAvailable: status.devAuthAvailable,
-      };
-      return authStatus;
+      const appCount = Number.isSafeInteger(status.seatalkAppCount) && status.seatalkAppCount > 0
+        ? status.seatalkAppCount : 1;
+      const pinnedApp = new URLSearchParams(window.location?.search || "").get("seatalkApp");
+      const selectedApp = pinnedApp === null ? null : Number(pinnedApp);
+      if (pinnedApp !== null && (
+        !/^[1-9]\d*$/.test(pinnedApp) || !Number.isSafeInteger(selectedApp) || selectedApp > appCount
+      )) {
+        throw new Error("SeaTalk App 入口参数无效，请检查入口 URL 中的 seatalkApp 序号。");
+      }
+      const candidates = selectedApp === null
+        ? Array.from({ length: appCount }, (_, index) => index + 1)
+        : [selectedApp];
+      const usedTokens = new Set();
+      for (const [attempt, appIndex] of candidates.entries()) {
+        // A rejected verification may consume the SSO token. Every app candidate
+        // gets its own SDK request instead of replaying the previous token.
+        const ssoToken = await getSeaTalkToken();
+        if (usedTokens.has(ssoToken)) {
+          throw new Error(
+            "SeaTalk SDK 重复返回已使用的 SSO Token，请重新打开页面，或在对应 App 入口 URL 指定 seatalkApp 序号。",
+          );
+        }
+        usedTokens.add(ssoToken);
+        try {
+          const result = await requestJson("/api/auth/seatalk", {
+            method: "POST",
+            body: { ssoToken, appIndex },
+          });
+          authStatus = {
+            authenticated: true,
+            user: result.user,
+            seatalkConfigured: true,
+            devAuthAvailable: status.devAuthAvailable,
+          };
+          return authStatus;
+        } catch (error) {
+          const candidateFailed =
+            (error.status === 401 || error.status === 502) &&
+            ["INVALID_SEATALK_SSO_TOKEN", "SEATALK_UNAVAILABLE", "SEATALK_APP_ACCESS_TOKEN_REJECTED"]
+              .includes(error.payload?.error);
+          if (!candidateFailed || attempt === candidates.length - 1) {
+            // In particular, EMAIL_NOT_ALLOWED must never try another candidate.
+            throw error;
+          }
+        }
+      }
+      throw new Error("SeaTalk 登录验证未通过，请从对应 App 重新打开。");
     }
 
     if (status.devAuthAvailable) {

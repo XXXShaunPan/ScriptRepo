@@ -203,10 +203,12 @@ async function createApp(options = {}) {
   });
 
   app.get("/api/auth/status", (req, res) => {
+    res.set("Cache-Control", "no-store");
     res.json({
       authenticated: Boolean(req.session.user),
       user: publicUser(req.session.user, appConfig.seatalk.adminEmployeeCodes),
       seatalkConfigured: seatalkAuth.isConfigured(),
+      seatalkAppCount: seatalkAuth.configuredAppCount ?? (seatalkAuth.isConfigured() ? 1 : 0),
       devAuthAvailable: Boolean(appConfig.auth.allowDevAuth),
     });
   });
@@ -243,7 +245,10 @@ async function createApp(options = {}) {
   app.post(
     "/api/auth/seatalk",
     asyncHandler(async (req, res) => {
-      const profile = await seatalkAuth.verifySSOToken(req.body?.ssoToken);
+      const profile = await seatalkAuth.verifySSOToken(
+        req.body?.ssoToken,
+        req.body?.appIndex,
+      );
       if (!hasLovitoEmail(profile)) {
         rejectEmailAccess(req, res);
         return;
@@ -467,7 +472,14 @@ async function createApp(options = {}) {
   });
 
   app.use((error, _req, res, _next) => {
-    console.error(error);
+    if (Array.isArray(error.authDiagnostics)) {
+      console.error("[SeaTalk SSO] authentication failed:", JSON.stringify({
+        code: error.code,
+        attempts: error.authDiagnostics,
+      }));
+    } else {
+      console.error(error);
+    }
     res.status(error.status || 500).json({
       error: error.code || "INTERNAL_ERROR",
       message: error.message || "Internal server error",
@@ -482,6 +494,7 @@ if (require.main === module) {
     .then((app) => {
       const { host, port } = config.server;
       app.listen(port, host, () => {
+        console.log(`SeaTalk SSO configured apps: ${config.seatalk.apps.length}`);
         console.log(
           `Lovito Task Hub WebApp listening at http://${host}:${port}`,
         );

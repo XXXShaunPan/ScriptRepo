@@ -1,8 +1,10 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const request = require("supertest");
+const vm = require("node:vm");
 const { createApp } = require("../server/index");
 const { SeaTalkAuth, hasLovitoEmail } = require("../server/seatalkAuth");
 const { AirflowClient } = require("../src/airflowClient");
@@ -339,11 +341,13 @@ test("both SeaTalk Apps can authenticate while credentials stay server-only", as
     return { ok: true, status: 200, text: async () => JSON.stringify(data) };
   });
   const app = await createApp({ config, airflowClientFactory: () => mockAirflowClient() });
-  for (const appId of ["first", "second"]) {
+  for (const [index, appId] of ["first", "second"].entries()) {
     const agent = request.agent(app);
     const status = await agent.get("/api/auth/status").expect(200);
     assert.equal(status.body.seatalkConfigured, true);
-    const login = await agent.post("/api/auth/seatalk").send({ ssoToken: appId }).expect(200);
+    assert.equal(status.body.seatalkAppCount, 2);
+    assert.equal(status.headers["cache-control"], "no-store");
+    const login = await agent.post("/api/auth/seatalk").send({ ssoToken: appId, appIndex: index + 1 }).expect(200);
     const init = await agent.get("/api/init").expect(200);
     assert.equal(init.body.config.seatalk.configured, true);
     for (const response of [status, login, init]) {
@@ -371,8 +375,112 @@ test("a verified second-App profile still requires a Lovito email", async () => 
   } });
   const agent = request.agent(app);
   const login = await agent.post("/api/auth/seatalk").send({
-    ssoToken: "fixture-second-app-token", email: "admin@lovito.com",
+    ssoToken: "fixture-second-app-token", email: "admin@lovito.com", appIndex: 2,
   }).expect(403);
   assert.equal(login.body.error, "EMAIL_NOT_ALLOWED");
+  await agent.get("/api/init").expect(401);
+});
+
+test("fresh-token browser flow authenticates through Express after the first app consumes a token with code 2002", async (t) => {
+  const config = testConfig({ allowDevAuth: false });
+  config.seatalk.apps = [
+    { appId: "first", appSecret: "first-fixture-secret" },
+    { appId: "second", appSecret: "second-fixture-secret" },
+  ];
+  const unusedTokens = new Set();
+  const verificationTokens = [];
+  const selectedApps = [];
+  let sdkCalls = 0;
+  t.mock.method(console, "error", () => {});
+  t.mock.method(global, "fetch", async (url, options) => {
+    assert.equal(new URL(url).hostname, "openapi.seatalk.io");
+    const body = JSON.parse(options.body);
+    let data;
+    if (new URL(url).pathname === "/auth/app_access_token") {
+      data = { code: 0, app_access_token: `${body.app_id}-access` };
+    } else {
+      assert.equal(new URL(url).search, "");
+      verificationTokens.push(body.token);
+      if (!unusedTokens.delete(body.token)) {
+        data = { code: 2000 };
+      } else if (options.headers.Authorization === "Bearer first-access") {
+        data = { code: 2002 };
+      } else {
+        assert.equal(options.headers.Authorization, "Bearer second-access");
+        data = { code: 0, profile: { employee_code: "user", email: "user@lovito.com" } };
+      }
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify(data) };
+  });
+  const app = await createApp({ config, airflowClientFactory: () => mockAirflowClient() });
+  const agent = request.agent(app);
+  const window = {
+    st: {
+      clientInfo: { app: "seatalk" },
+      getSSOToken: async () => {
+        const token = `one-use-token-${++sdkCalls}`;
+        unusedTokens.add(token);
+        return token;
+      },
+    },
+    dispatchEvent() {},
+  };
+  const context = vm.createContext({
+    window,
+    URLSearchParams,
+    fetch: async (url, options = {}) => {
+      const call = agent[(options.method || "get").toLowerCase()](url);
+      if (options.body) {
+        const body = JSON.parse(options.body);
+        if (url === "/api/auth/seatalk") selectedApps.push(body.appIndex);
+        call.send(body);
+      }
+      const response = await call;
+      return {
+        ok: response.status >= 200 && response.status < 300,
+        status: response.status,
+        text: async () => response.text,
+      };
+    },
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../public/apiClient.js"), "utf8"), context);
+  const init = await window.airflowApp.getInit();
+  assert.equal(init.config.authUser.email, "user@lovito.com");
+  assert.equal(sdkCalls, 2);
+  assert.deepEqual(selectedApps, [1, 2]);
+  assert.deepEqual(verificationTokens, ["one-use-token-1", "one-use-token-2"]);
+  const status = await agent.get("/api/auth/status").expect(200);
+  assert.equal(status.body.authenticated, true);
+});
+
+test("SSO failure logs provider codes per app but never logs credentials or exposes diagnostics to clients", async (t) => {
+  const config = testConfig({ allowDevAuth: false });
+  config.seatalk.apps = [
+    { appId: "private-app-one", appSecret: "private-secret-one" },
+    { appId: "private-app-two", appSecret: "private-secret-two" },
+  ];
+  const logs = [];
+  t.mock.method(console, "error", (...args) => logs.push(args));
+  t.mock.method(global, "fetch", async (url) => ({
+    ok: true, status: 200,
+    text: async () => JSON.stringify(url.endsWith("/auth/app_access_token")
+      ? { code: 0, app_access_token: "private-access-token" }
+      : { code: 2000, message: "private-sso-token private-secret-one private-app-two" }),
+  }));
+  const app = await createApp({ config, airflowClientFactory: () => assert.fail("No Airflow access expected") });
+  const agent = request.agent(app);
+  for (const appIndex of [1, 2]) {
+    const failure = await agent.post("/api/auth/seatalk").send({ ssoToken: `private-sso-token-${appIndex}`, appIndex }).expect(401);
+    assert.equal(failure.body.error, "INVALID_SEATALK_SSO_TOKEN");
+    assert.equal(failure.text.includes("authDiagnostics"), false);
+    assert.equal(failure.text.includes("providerCode"), false);
+  }
+  assert.equal(logs.length, 2);
+  assert.equal(logs.every((entry) => entry[0] === "[SeaTalk SSO] authentication failed:"), true);
+  const details = logs.flatMap((entry) => JSON.parse(entry[1]).attempts);
+  assert.deepEqual(details.map((item) => [item.app, item.providerCode]), [[1, 2000], [2, 2000]]);
+  for (const value of ["private-sso-token", "private-access-token", ...config.seatalk.apps.flatMap((app) => [app.appId, app.appSecret])]) {
+    assert.equal(JSON.stringify(logs).includes(value), false);
+  }
   await agent.get("/api/init").expect(401);
 });
