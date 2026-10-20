@@ -484,3 +484,151 @@ test("SSO failure logs provider codes per app but never logs credentials or expo
   }
   await agent.get("/api/init").expect(401);
 });
+
+test("successful SeaTalk login logs only the permitted identity and verified app once", async (t) => {
+  const logs = [];
+  t.mock.method(console, "info", (...args) => logs.push(args));
+  const config = testConfig({ admins: ["fixture.user"], allowDevAuth: false });
+  config.seatalk.apps = [
+    { appId: "private-first-app", appSecret: "private-first-secret" },
+    { appId: "private-second-app", appSecret: "private-second-secret" },
+  ];
+  const expectedUser = {
+    employeeCode: "123456",
+    username: "fixture.user",
+    email: "fixture.user@lovito.com",
+    name: "Fixture User\nSecond Line",
+    isAdmin: true,
+  };
+  const seatalkAuth = new SeaTalkAuth(config.seatalk);
+  for (const client of seatalkAuth.clients) {
+    client.verifySSOToken = async () => ({
+      ...expectedUser,
+      seatalkAppIndex: 999, // The wrapper must replace this with the verified index.
+      token: "private-profile-token",
+      appSecret: "private-profile-secret",
+      raw: { access_token: "private-access-token", password: "private-password" },
+    });
+  }
+  const app = await createApp({ config, seatalkAuth, airflowClientFactory: () => mockAirflowClient() });
+  for (const appIndex of [1, 2]) {
+    await t.test(`configured app ${appIndex}`, async () => {
+      const agent = request.agent(app);
+      const response = await agent.post("/api/auth/seatalk").send({
+        ssoToken: "private-sso-token", appIndex,
+        email: "spoofed@lovito.com", username: "spoofed-user",
+      }).expect(200);
+      assert.deepEqual(response.body.user, expectedUser);
+      assert.equal(logs.length, appIndex);
+      const [prefix, line] = logs[appIndex - 1];
+      assert.equal(prefix, "[SeaTalk SSO] authentication succeeded:");
+      assert.equal(line.includes("\n"), false);
+      const logged = JSON.parse(line);
+      assert.equal(Number.isFinite(Date.parse(logged.timestamp)), true);
+      assert.deepEqual(Object.keys(logged).sort(), ["app", "authMode", "timestamp", "user"]);
+      assert.equal(logged.authMode, "seatalk");
+      assert.equal(logged.app, appIndex);
+      assert.deepEqual(logged.user, expectedUser);
+      const forbidden = [
+        "private-sso-token", "private-profile-token", "private-profile-secret",
+        "private-access-token", "private-password", "spoofed-user", "spoofed@lovito.com",
+        ...config.seatalk.apps.flatMap((item) => [item.appId, item.appSecret]),
+      ];
+      for (const value of forbidden) assert.equal(line.includes(value), false);
+      assert.equal(line.includes("raw"), false);
+      assert.equal(line.includes("seatalkAppId"), false);
+      assert.equal(line.includes(response.headers["set-cookie"][0].split(";")[0]), false);
+      await agent.get("/api/auth/status").expect(200);
+      await agent.get("/api/init").expect(200);
+      await agent.get("/api/airflow/dags").expect(200);
+      assert.equal(logs.length, appIndex);
+    });
+  }
+});
+
+test("development login logs the public user with an explicit dev mode and no app", async (t) => {
+  const logs = [];
+  t.mock.method(console, "info", (...args) => logs.push(args));
+  const config = testConfig();
+  config.auth.devUser.raw = { token: "private-dev-token" };
+  config.auth.devUser.appSecret = "private-dev-secret";
+  const app = await createApp({ config, airflowClientFactory: () => mockAirflowClient() });
+  const agent = request.agent(app);
+  const response = await agent.post("/api/auth/dev").expect(200);
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0][0], "[Dev Auth] authentication succeeded:");
+  const logged = JSON.parse(logs[0][1]);
+  assert.equal(logged.authMode, "dev");
+  assert.equal(logged.app, null);
+  assert.deepEqual(logged.user, response.body.user);
+  assert.equal(logs[0][1].includes("private-dev-"), false);
+  await agent.get("/api/auth/status").expect(200);
+  await agent.get("/api/init").expect(200);
+  assert.equal(logs.length, 1);
+});
+
+test("SSO or development email rejection never logs authentication success", async (t) => {
+  const logs = [];
+  t.mock.method(console, "info", (...args) => logs.push(args));
+  const config = testConfig();
+  config.auth.devUser.email = "dev@example.com";
+  const app = await createApp({
+    config,
+    seatalkAuth: {
+      isConfigured: () => true,
+      verifySSOToken: async () => ({ employeeCode: "user", email: "user@example.com" }),
+    },
+    airflowClientFactory: () => assert.fail("Denied users must not reach Airflow"),
+  });
+  const agent = request.agent(app);
+  await agent.post("/api/auth/seatalk").send({ ssoToken: "private-sso-token" }).expect(403);
+  await agent.post("/api/auth/dev").expect(403);
+  assert.deepEqual(logs, []);
+  await agent.get("/api/init").expect(401);
+});
+
+test("failed SSO verification never produces an authentication success log", async (t) => {
+  const logs = [];
+  t.mock.method(console, "info", (...args) => logs.push(args));
+  t.mock.method(console, "error", () => {});
+  const app = await createApp({
+    config: testConfig({ allowDevAuth: false }),
+    seatalkAuth: {
+      isConfigured: () => true,
+      verifySSOToken: async () => {
+        throw Object.assign(new Error("Verification rejected"), {
+          status: 401, code: "INVALID_SEATALK_SSO_TOKEN", authDiagnostics: [],
+        });
+      },
+    },
+    airflowClientFactory: () => assert.fail("Failed authentication must not reach Airflow"),
+  });
+  const agent = request.agent(app);
+  await agent.post("/api/auth/seatalk").send({ ssoToken: "private-sso-token" }).expect(401);
+  await agent.get("/api/init").expect(401);
+  assert.deepEqual(logs, []);
+});
+
+test("session persistence failure returns an error without logging a successful login", async (t) => {
+  const logs = [];
+  t.mock.method(console, "info", (...args) => logs.push(args));
+  t.mock.method(console, "error", () => {});
+  const app = await createApp({
+    config: testConfig(),
+    airflowClientFactory: () => mockAirflowClient(),
+  });
+  let store;
+  app.get("/__test__/session-store", (req, res) => {
+    store = req.sessionStore;
+    res.sendStatus(200);
+  });
+  const agent = request.agent(app);
+  await agent.get("/__test__/session-store").expect(200);
+  t.mock.method(store, "set", (_sessionId, _session, callback) => {
+    callback(new Error("Session persistence failed"));
+  });
+  await agent.post("/api/auth/dev").timeout(1000).expect(500);
+  const status = await agent.get("/api/auth/status").expect(200);
+  assert.equal(status.body.authenticated, false);
+  assert.deepEqual(logs, []);
+});

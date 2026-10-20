@@ -25,6 +25,36 @@ function rejectEmailAccess(req, res) {
   });
 }
 
+async function completeLogin(req, res, appConfig, profile, authMode) {
+  req.session.user = profile;
+  req.session.authMode = authMode;
+  try {
+    await new Promise((resolve, reject) => {
+      req.session.save((error) => error ? reject(error) : resolve());
+    });
+  } catch (error) {
+    // Do not report a successful login (or retry persisting it on response end)
+    // if the session store did not save the authenticated identity.
+    req.session = null;
+    throw error;
+  }
+
+  const user = publicUser(profile, appConfig.seatalk.adminEmployeeCodes);
+  console.info(
+    authMode === "seatalk"
+      ? "[SeaTalk SSO] authentication succeeded:"
+      : "[Dev Auth] authentication succeeded:",
+    JSON.stringify({
+      timestamp: new Date().toISOString(),
+      authMode,
+      app: authMode === "seatalk" && Number.isInteger(profile.seatalkAppIndex)
+        ? profile.seatalkAppIndex : null,
+      user,
+    }),
+  );
+  res.json({ user });
+}
+
 function safeFilePart(value) {
   return (
     String(value || "airflow")
@@ -231,14 +261,7 @@ async function createApp(options = {}) {
         rejectEmailAccess(req, res);
         return;
       }
-      req.session.user = user;
-      req.session.authMode = "dev";
-      res.json({
-        user: publicUser(
-          req.session.user,
-          appConfig.seatalk.adminEmployeeCodes,
-        ),
-      });
+      await completeLogin(req, res, appConfig, user, "dev");
     }),
   );
 
@@ -253,11 +276,7 @@ async function createApp(options = {}) {
         rejectEmailAccess(req, res);
         return;
       }
-      req.session.user = profile;
-      req.session.authMode = "seatalk";
-      res.json({
-        user: publicUser(profile, appConfig.seatalk.adminEmployeeCodes),
-      });
+      await completeLogin(req, res, appConfig, profile, "seatalk");
     }),
   );
 

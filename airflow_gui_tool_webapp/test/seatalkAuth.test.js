@@ -66,12 +66,14 @@ test("secondary App token is tried with its own credentials without replacing th
   const auth = new SeaTalkAuth({ apps });
   const secondary = await auth.verifySSOToken("secondary-app-sso", 2);
   assert.equal(secondary.seatalkAppId, "secondary-app");
+  assert.equal(secondary.seatalkAppIndex, 2);
   const primary = await auth.verifySSOToken("primary-app-sso", 1);
   assert.equal(primary.seatalkAppId, "primary-app");
   const tokenRequests = calls.filter((call) => call.url.pathname === "/auth/app_access_token");
   assert.deepEqual(tokenRequests.map((call) => call.body.app_id), ["secondary-app", "primary-app"]);
   const published = publicUser(secondary);
   assert.equal("seatalkAppId" in published, false);
+  assert.equal("seatalkAppIndex" in published, false);
   assert.equal("appSecret" in published, false);
 });
 

@@ -262,7 +262,7 @@ class SeaTalkAuth {
     try {
       const user = await client.verifySSOToken(token);
       // Keep the verified source on the server; publicUser omits this field.
-      return { ...user, seatalkAppId: client.appId };
+      return { ...user, seatalkAppId: client.appId, seatalkAppIndex: selectedApp };
     } catch (error) {
       const unavailable = error.code !== "INVALID_SEATALK_SSO_TOKEN";
       const diagnostics = (error.authDiagnostics || [{ stage: "unknown" }])
