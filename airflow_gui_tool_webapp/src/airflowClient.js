@@ -435,8 +435,8 @@ class AirflowClient {
       },
       "dags",
     );
-    const dags = (data.dags || [])
-      .map((dag) => this.normalizeDag(dag))
+    const allDags = (data.dags || []).map((dag) => this.normalizeDag(dag));
+    const dags = allDags
       .filter(
         (dag) =>
           !ownerPattern ||
@@ -450,6 +450,8 @@ class AirflowClient {
 
     return {
       dags,
+      // Tag administration must include tags outside the administrator's Owner filter.
+      availableTags: [...new Set(allDags.flatMap(dag => dag.tags))],
       total: dags.length,
       totalAirflow: Number(data.total_entries || data.dags?.length || 0),
       owner,
@@ -596,20 +598,33 @@ class AirflowClient {
     return { tasks };
   }
 
-  async listDagRuns(dagId, limit = 25) {
+  async listDagRuns(dagId, limit = 25, offset = 0) {
+    const isInteger = value => typeof value === "string" ? /^\d+$/.test(value) : Number.isSafeInteger(value);
+    if (!isInteger(limit) || Number(limit) < 1 || Number(limit) > 100 ||
+        !isInteger(offset) || !Number.isSafeInteger(Number(offset)) || Number(offset) < 0) {
+      throw Object.assign(new Error("limit 必须在 1–100 之间，offset 必须为非负整数。"), {
+        code: "INVALID_RUN_PAGE", status: 400,
+      });
+    }
+    limit = Number(limit);
+    offset = Number(offset);
     let data;
     try {
       data = await this.apiGet(
         `/api/v1/dags/${encodeURIComponent(dagId)}/dagRuns`,
         {
           limit,
+          offset,
           order_by: "-execution_date",
         },
       );
-    } catch {
+    } catch (error) {
+      // Only older Airflow versions rejecting the sort parameter need the
+      // fallback. A timeout must not retry the page with an unrelated order.
+      if (!/^(400|422)\b|order_by|unsupported sort/i.test(error.message)) throw error;
       data = await this.apiGet(
         `/api/v1/dags/${encodeURIComponent(dagId)}/dagRuns`,
-        { limit },
+        { limit, offset },
       );
     }
 
@@ -620,7 +635,15 @@ class AirflowClient {
           String(a.execution_date || ""),
         ),
       );
-    return { dag_runs: dagRuns };
+    const next = offset + dagRuns.length;
+    const total = data.total_entries != null && Number.isSafeInteger(Number(data.total_entries)) &&
+      Number(data.total_entries) >= 0
+      ? Number(data.total_entries) : null;
+    const more = dagRuns.length > 0 && (total == null ? dagRuns.length === limit : next < total);
+    return {
+      dag_runs: dagRuns, total_entries: total,
+      offset, limit, next_offset: more ? next : null, has_more: more,
+    };
   }
 
   async listActiveDagRuns(dagId, limit = MAX_ACTIVE_DAG_RUNS_PER_DAG + 1) {

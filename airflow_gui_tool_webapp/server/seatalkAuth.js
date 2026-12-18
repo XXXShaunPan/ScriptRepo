@@ -309,7 +309,6 @@ function userIdentityCandidates(user = {}) {
     user.username,
     email,
     email && email.split("@")[0],
-    user.name,
   ]
     .map(identityKey)
     .filter(Boolean);

@@ -13,9 +13,13 @@ function browserFixture({ width = 1600, height = 900, fetch, seatalkSdk, search 
       nodes.set(id, {
         hidden: id !== "appShell",
         textContent: "",
+        value: "",
+        style: { setProperty() {} },
         children: [],
         addEventListener() {},
         querySelectorAll: () => [],
+        querySelector: () => null,
+        contains: () => false,
         classList: { toggle() {} },
         focus() { this.focused = true; },
         appendChild(child) { this.children.push(child); },
@@ -54,15 +58,19 @@ function browserFixture({ width = 1600, height = 900, fetch, seatalkSdk, search 
     requestAnimationFrame: (callback) => callback(),
     setTimeout() { return 1; },
     clearInterval: (id) => clearedIntervals.push(id),
+    CSS: { escape: String },
     URLSearchParams,
   });
-  for (const file of ["apiClient.js", "renderer.js"]) {
+  for (const file of ["apiClient.js", "renderer.js", "admin.js"]) {
     const source = fs.readFileSync(path.join(__dirname, "..", "public", file), "utf8");
     vm.runInContext(source, context, { filename: file });
   }
   const harness = vm.runInContext(`({
     state, elements, cacheElements, init, checkViewportSize,
-    closeViewportWarning, showAccessDenied, maybeOpenGuideTips, showToast
+    closeViewportWarning, showAccessDenied, maybeOpenGuideTips, showToast,
+    loadWorkspace, applySettings, renderDagConfFields, buildDagRunConf,
+    consumeRunPage, loadMoreRuns, getDagCategoryFilters, getVisibleDags,
+    saveLastView, queuePreferences, flushPreferences, refreshSelectedDag
   })`, context);
   harness.cacheElements();
   harness.state.lastView.guideTipsSeen = true;
@@ -368,4 +376,192 @@ test("a pinned failed app cannot fall back to another app or development auth", 
   await assert.rejects(fixture.window.airflowApp.loginWithSeaTalk(), { status: 401 });
   assert.equal(sdkCalls, 1);
   assert.equal(loginBodies.length, 1);
+});
+
+function workspaceFixture(view = {}, isAdmin = true) {
+  const f = browserFixture({ width: 390 });
+  f.state.isMobileViewport = true;
+  f.window.airflowApp.saveState = async () => {};
+  f.loadWorkspace({
+    config: {
+      serviceId: "main", owner: "Shaun", services: [{ id: "main" }],
+      canToggleDag: isAdmin, authUser: { isAdmin }, dagConfStatus: { ready: true },
+      dagConfFieldMapping: [{ dag_name: "demo", keys: ["site"], alias: ["站点"], tips: ["BR"] }],
+    },
+    state: view,
+  });
+  return f;
+}
+
+test("loadWorkspace restores empty owner, query, mobile view and toggles; help is seen only once", async () => {
+  const f = workspaceFixture({ owner: "", dagSearch: "ABC", mobileView: "log", autoTail: false });
+  const saved = [];
+  f.window.airflowApp.saveState = async patch => saved.push(patch);
+  assert.equal(f.elements.ownerInput.value, "");
+  assert.equal(f.elements.dagSearchInput.value, "ABC");
+  assert.equal(f.state.dagSearch, "abc");
+  assert.equal(f.state.autoTail, false);
+  assert.equal(f.state.mobileView, "log");
+  f.maybeOpenGuideTips();
+  assert.equal(f.elements.guideTipsModal.hidden, false);
+  await f.flushPreferences();
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].guideTipsSeen, true);
+  f.elements.guideTipsModal.hidden = true;
+  f.maybeOpenGuideTips();
+  assert.equal(f.elements.guideTipsModal.hidden, true);
+});
+
+test("preference queue coalesces rapid state changes without reverting the latest run", async () => {
+  const f = workspaceFixture();
+  const saved = [];
+  let unblock;
+  f.window.airflowApp.saveState = patch => {
+    saved.push(patch);
+    if (saved.length === 1) return new Promise(resolve => { unblock = resolve; });
+  };
+  f.queuePreferences({ selectedDagRunId: "old" });
+  f.queuePreferences({ selectedDagRunId: "next" });
+  f.queuePreferences({ guideTipsSeen: true });
+  f.queuePreferences({ selectedDagRunId: "new" });
+  assert.equal(saved.length, 1);
+  unblock();
+  await f.flushPreferences();
+  f.queuePreferences({ selectedDagRunId: "new" });
+  assert.equal(saved.length, 2);
+  assert.equal(saved[1].selectedDagRunId, "new");
+  assert.equal(saved[1].guideTipsSeen, true);
+});
+
+test("refreshing controls enforces live roles, excludes emails and falls back when the active tag is hidden", () => {
+  const f = workspaceFixture({ dagCategory: "tag:paid-ads" });
+  f.state.dags = [
+    { dag_id: "d", owners: [], tags: ["Paid_ads", "Paid Ads", "demo@lovito.test"] },
+    { dag_id: "e", owners: [], tags: ["Listing", "Paid Ads"] },
+  ];
+  assert.deepEqual(Array.from(f.getDagCategoryFilters(), c => c.count), [2, 2, 1, 0]);
+  f.applySettings({ authUser: { isAdmin: false }, visibleTags: ["tag:listing"] });
+  assert.equal(f.elements.manageUsersButton.hidden, true);
+  assert.equal(f.elements.manageTagsButton.hidden, true);
+  assert.equal(f.elements.editDagConfButton.hidden, true);
+  assert.equal(f.state.dagCategory, "all");
+  assert.deepEqual(Array.from(f.getDagCategoryFilters(), c => c.key), ["all", "tag:listing", "other"]);
+  assert.doesNotMatch(f.elements.dagList.innerHTML, /Paid Ads|demo@/);
+  assert.equal(f.getVisibleDags().length, 2);
+  f.state.dagCategory = "other";
+  assert.equal(f.getVisibleDags()[0].dag_id, "d");
+  f.applySettings({ authUser: { isAdmin: true }, visibleTags: [] });
+  assert.equal(f.elements.manageUsersButton.hidden, false);
+  assert.deepEqual(Array.from(f.getDagCategoryFilters(), c => c.key), ["all", "other"]);
+});
+
+test("background configuration updates preserve drafts and escape HTML in labels and tips", () => {
+  const f = workspaceFixture();
+  f.state.selectedDag = { dag_id: "demo" };
+  f.renderDagConfFields();
+  const fields = f.elements.mappedConfFields;
+  fields.querySelectorAll = () => [{ dataset: { confKey: "site" }, value: 'BR" onclick="bad' }];
+  const original = fields.innerHTML;
+  f.applySettings({ dagConfFieldMapping: [{
+    dag_name: "demo", keys: ["site"], alias: ['<title>"'], tips: ["<script>alert(1)</script>"],
+  }] });
+  assert.equal(f.elements.applyConfButton.hidden, false);
+  assert.equal(fields.innerHTML, original);
+  assert.equal(f.buildDagRunConf().site, 'BR" onclick="bad');
+  f.renderDagConfFields({ force: true });
+  assert.equal(f.elements.applyConfButton.hidden, true);
+  assert.match(fields.innerHTML, /&lt;title&gt;&quot;/);
+  assert.match(fields.innerHTML, /&lt;script&gt;/);
+  assert.match(fields.innerHTML, /BR&quot; onclick=&quot;bad/);
+  assert.doesNotMatch(fields.innerHTML, /<script>| onclick="bad/);
+  f.applySettings({ dagConfFieldMapping: [] }, { forceConf: true });
+  assert.equal(f.elements.confJsonField.hidden, false);
+  assert.equal(fields.hidden, true);
+  assert.equal(f.elements.editDagConfButton.hidden, false);
+});
+
+test("pagination deduplicates overlapping pages and stops if an upstream service ignores offset", () => {
+  const f = workspaceFixture();
+  const page = { ids: new Set(), offset: 0 };
+  const consume = (...ids) => f.consumeRunPage(page, {
+    dag_runs: ids.map(dag_run_id => ({ dag_run_id })), has_more: true,
+  });
+  assert.equal(consume("a", "b").length, 2);
+  assert.equal(consume("b", "c").length, 1);
+  assert.equal(page.offset, 4);
+  assert.equal(page.more, true);
+  assert.equal(consume("b", "c").length, 0);
+  assert.equal(page.more, false);
+});
+
+test("scroll requests are single-flight, retryable and discarded after changing DAG", async () => {
+  const f = workspaceFixture();
+  let release, calls = 0;
+  f.state.runPage = { dagId: "demo", ids: new Set(), more: true, offset: 30 };
+  f.window.airflowApp.listDagRuns = async (dag, limit, offset) => {
+    calls++;
+    assert.equal(dag, "demo");
+    assert.equal(limit, 30);
+    assert.equal(offset, 30);
+    if (calls === 1) throw new Error("network");
+    return new Promise(resolve => { release = resolve; });
+  };
+  await f.loadMoreRuns();
+  assert.equal(f.state.runPage.error, true);
+  const pending = f.loadMoreRuns();
+  await f.loadMoreRuns();
+  assert.equal(calls, 2);
+  f.state.runPage = { dagId: "other", ids: new Set(), more: false, offset: 0 };
+  release({ dag_runs: [{ dag_run_id: "stale" }] });
+  await pending;
+  assert.equal(f.state.dagRuns.length, 0);
+  assert.equal(f.state.runPage.offset, 0);
+});
+
+test("restore a run beyond page one by ID, including the mapped task and previous try", async () => {
+  const view = {
+    selectedDagId: "demo", selectedDagRunId: "old", selectedTaskId: "mapped", mapIndex: 2,
+    tryNumber: 1, mobileView: "detail", logScrollTop: 165, logScrollLeft: 23, autoTail: false,
+  };
+  const f = workspaceFixture(view);
+  f.state.selectedDag = { dag_id: "demo", owners: [] };
+  let requests = 0, logged;
+  Object.assign(f.window.airflowApp, {
+    listTasks: async () => ({ tasks: [] }),
+    listDagRuns: async () => {
+      requests++;
+      return { dag_runs: [{ dag_run_id: "new", state: "success" }], has_more: true };
+    },
+    getDagRun: async (_, runId) => ({ dag_run_id: runId, state: "success" }),
+    listTaskInstances: async () => ({
+      task_instances: [1, 2].map(map_index => ({ task_id: "mapped", map_index, try_number: 3 })),
+    }),
+    listTaskTries: async () => ({ task_tries: [3, 2, 1].map(try_number => ({ try_number })) }),
+    getTaskLog: async params => { logged = params; return { log: "ready" }; },
+  });
+  await f.refreshSelectedDag({ restoreState: view });
+  assert.equal(f.state.selectedRun.dag_run_id, "old");
+  assert.equal(logged.mapIndex, 2);
+  assert.equal(logged.tryNumber, 1);
+  assert.equal(f.elements.logViewer.scrollTop, 165);
+  assert.equal(f.elements.logViewer.scrollLeft, 23);
+  assert.equal(f.state.mobileView, "detail");
+  assert.equal(f.state.runPage.offset, 1);
+  assert.equal(requests, 1);
+});
+
+test("after restart a read may reauthenticate, but triggering never silently replays", async () => {
+  const calls = [];
+  const fixture = browserFixture({
+    fetch: async url => {
+      calls.push(url);
+      if (url === "/api/auth/status") return jsonResponse({ authenticated: true, user: { email: "a@lovito.test" } });
+      if (url === "/api/settings" && calls.filter(c => c === "/api/settings").length === 2) return jsonResponse({ ok: true });
+      return jsonResponse({ error: "UNAUTHENTICATED" }, 401);
+    },
+  });
+  const api = fixture.window.airflowApp;
+  assert.equal((await api.getSettings()).ok, true);
+  await assert.rejects(api.triggerDag("a", {}), /重新登录/);
+  assert.equal(calls.filter(url => url.endsWith("/dag-runs")).length, 1);
 });

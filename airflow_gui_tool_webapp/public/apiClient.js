@@ -164,8 +164,28 @@
   }
 
   async function authenticatedRequest(path, options) {
-    await ensureAuthenticated();
-    return requestJson(path, options);
+    const previous = await ensureAuthenticated();
+    try {
+      return await requestJson(path, options);
+    } catch (error) {
+      if (error.status !== 401 || error.payload?.error !== "UNAUTHENTICATED") throw error;
+      // A process restart drops sessions, not preferences. Share a fresh SSO
+      // handshake, never reload the WebView or automatically replay an action.
+      if (previous === authStatus) {
+        authPromise = null;
+        authStatus = null;
+      }
+      const next = await ensureAuthenticated();
+      if (previous.user?.email?.toLowerCase() !== next.user?.email?.toLowerCase()) {
+        const message = "登录账号已改变，请重新打开任务中心。";
+        window.dispatchEvent(new CustomEvent("airflow:access-denied", { detail: { message } }));
+        throw new Error(message);
+      }
+      if (options?.method && path !== "/api/state") {
+        throw new Error("已重新登录，请确认后重试。");
+      }
+      return requestJson(path, options);
+    }
   }
 
   async function notify(message) {
@@ -210,8 +230,20 @@
   window.airflowApp = {
     loginWithSeaTalk,
     getInit: async () => authenticatedRequest("/api/init"),
-    reloadDagConfMapping: async () =>
-      authenticatedRequest("/api/reload-dag-conf-mapping", { method: "POST" }),
+    getSettings: () => authenticatedRequest("/api/settings", { cache: "no-cache" }),
+    listUsers: () => authenticatedRequest("/api/admin/users", { cache: "no-store" }),
+    setUserRole: (id, role) =>
+      authenticatedRequest(`/api/admin/users/${encodePart(id)}`, {
+        method: "PATCH", body: { role },
+      }),
+    setVisibleTags: (serviceId, visibleTags) =>
+      authenticatedRequest("/api/admin/tags", {
+        method: "PUT", body: { serviceId, visibleTags },
+      }),
+    saveDagConf: (dagId, fields, revision) =>
+      authenticatedRequest(`/api/admin/dag-conf/${encodePart(dagId)}`, {
+        method: "PUT", body: { fields, revision },
+      }),
     checkUpdate: async () => authenticatedRequest("/api/update/check"),
     downloadUpdate: async () => {
       throw new Error("WebApp 版本由部署流程更新，无需下载桌面更新包。");
@@ -245,9 +277,9 @@
       }),
     listTasks: async (dagId) =>
       authenticatedRequest(`/api/airflow/dags/${encodePart(dagId)}/tasks`),
-    listDagRuns: async (dagId, limit) =>
+    listDagRuns: async (dagId, limit, offset = 0) =>
       authenticatedRequest(
-        `/api/airflow/dags/${encodePart(dagId)}/dag-runs${queryString({ limit })}`,
+        `/api/airflow/dags/${encodePart(dagId)}/dag-runs${queryString({ limit, offset })}`,
       ),
     getDagRun: async (dagId, dagRunId) =>
       authenticatedRequest(
@@ -278,7 +310,7 @@
     getTaskLog: async (params) =>
       authenticatedRequest(`/api/airflow/logs${queryString(params)}`),
     saveState: async (patch) =>
-      authenticatedRequest("/api/state", { method: "POST", body: patch }),
+      authenticatedRequest("/api/state", { method: "POST", body: patch, keepalive: true }),
     clearState: async () =>
       authenticatedRequest("/api/state", { method: "DELETE" }),
     notify,

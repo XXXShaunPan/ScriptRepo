@@ -1115,12 +1115,6 @@ body.is-workspace-resizing {
   white-space: nowrap;
 }
 
-.toggle input {
-  width: 15px;
-  height: 15px;
-  accent-color: var(--blue);
-}
-
 .status-strip {
   min-height: 36px;
   padding: 8px 12px;
@@ -3777,10 +3771,6 @@ textarea:focus,
   color: #5f6f85;
 }
 
-.toggle input {
-  accent-color: var(--teal-700);
-}
-
 .status-strip {
   min-height: 42px;
   margin: 10px 12px;
@@ -4428,4 +4418,565 @@ textarea:focus,
     padding-inline: 7px;
     font-size: 10px;
   }
+}
+
+/* Workspace management uses the existing glass panels and control tokens. */
+.topbar-actions .button.admin-icon,
+.category-bar .admin-icon {
+  width: 40px;
+  padding: 0;
+  flex: 0 0 40px;
+  color: var(--blue-dark);
+}
+
+.category-bar {
+  align-items: center;
+  overflow: hidden;
+}
+
+.category-items {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  gap: inherit;
+  margin-block: -6px;
+  padding-block: 6px;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scroll-snap-type: x proximity;
+  scrollbar-width: thin;
+  scrollbar-color: inherit;
+}
+
+.dag-switch:disabled {
+  cursor: default;
+}
+
+.conf-field {
+  display: grid;
+  gap: 5px;
+}
+
+.mapped-conf-title {
+  min-height: 18px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+#editDagConfButton {
+  width: 25px;
+  height: 25px;
+  border-radius: 9px;
+  color: var(--blue-dark);
+}
+
+#editDagConfButton svg {
+  width: 14px;
+  height: 14px;
+}
+
+#confInput {
+  display: block;
+  width: 100%;
+}
+
+.conf-status,
+.conf-apply {
+  color: var(--blue-dark);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.conf-status.warning {
+  color: var(--red);
+}
+
+.conf-apply,
+.run-footer {
+  border: 0;
+  background: transparent;
+}
+
+.conf-apply {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.run-footer {
+  flex: none;
+  padding: 8px;
+  border-radius: 10px;
+  color: var(--blue-dark);
+  font-size: 12px;
+}
+
+.run-footer:enabled:hover {
+  background: var(--teal-50);
+}
+
+.run-footer:disabled {
+  cursor: default;
+  color: var(--muted);
+}
+
+@media (min-width: 901px) {
+  .detail-pane {
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+
+  .detail-pane > .pane-header,
+  .trigger-form {
+    flex-shrink: 0;
+  }
+
+  .split-content {
+    min-height: 340px;
+    grid-template-rows: minmax(180px, 1fr) minmax(130px, 0.7fr);
+  }
+}
+
+.admin-modal {
+  width: min(800px, 100%);
+  max-height: min(740px, calc(100dvh - 48px));
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+
+[data-mode="tags"] .admin-modal {
+  width: min(630px, 100%);
+}
+
+[data-mode="conf"] .admin-modal {
+  width: min(900px, 100%);
+}
+
+.admin-modal .modal-header {
+  padding: 18px 20px;
+}
+
+.admin-modal .modal-header .icon-button {
+  flex: none;
+  width: 34px;
+  height: 34px;
+}
+
+.admin-body {
+  min-height: 0;
+  padding: 16px 20px 20px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  background: rgba(248, 251, 255, 0.7);
+}
+
+.admin-footer,
+.admin-toolbar,
+.tag-tools,
+.role-control {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.admin-footer {
+  padding: 12px 20px;
+  border-top: 1px solid var(--line);
+  background: var(--glass-fill);
+}
+
+.admin-feedback {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.admin-feedback.error {
+  color: var(--red);
+}
+
+.admin-body input[aria-invalid="true"] {
+  border-color: var(--red);
+  box-shadow: 0 0 0 3px rgba(194, 65, 12, 0.12);
+}
+
+.admin-modal .button.compact,
+.role-control select {
+  height: 35px;
+  border-radius: 11px;
+  font-size: 13px;
+}
+
+.admin-modal .button.compact {
+  padding: 0 14px;
+}
+
+.admin-toolbar input[type="search"],
+.tag-tools input {
+  min-width: 0;
+  flex: 1;
+}
+
+.admin-toolbar .chip {
+  flex-shrink: 0;
+}
+
+.user-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 150px 165px;
+  align-items: center;
+  gap: 14px;
+  padding: 11px 12px;
+  font-size: 13px;
+}
+
+.user-heading {
+  margin-top: 8px;
+  color: var(--muted);
+  font-weight: 650;
+  font-size: 12px;
+}
+
+#userRows,
+.tag-option {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--glass-fill);
+}
+
+.user-row + .user-row {
+  border-top: 1px solid var(--line);
+}
+
+.user-profile,
+.tag-auto,
+.tag-option,
+.conf-columns > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.user-profile strong,
+.user-profile span:not(.user-initial) {
+  display: block;
+}
+
+.user-row time,
+.user-profile span:not(.user-initial) {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.user-profile strong {
+  margin-bottom: 3px;
+  color: var(--ink);
+}
+
+.user-initial {
+  display: grid;
+  place-items: center;
+  flex: 0 0 34px;
+  height: 34px;
+  border-radius: 12px;
+  font-size: 15px;
+  font-weight: 720;
+  text-transform: uppercase;
+  background: var(--teal-100);
+  color: var(--blue-dark);
+}
+
+.role-control select {
+  flex: 1;
+  padding-inline: 8px;
+  border: 1px solid var(--blue-line);
+  color: var(--ink);
+  background: white;
+}
+
+.role-control .button:disabled {
+  background: var(--soft);
+  color: var(--muted);
+  box-shadow: none;
+}
+
+.tag-tools {
+  margin-block: 16px 12px;
+}
+
+.tag-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.tag-auto,
+.tag-option {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 620;
+}
+
+.tag-option {
+  padding: 12px;
+  border-radius: 12px;
+}
+
+.tag-option:has(:checked) {
+  border-color: var(--blue-line);
+  background: var(--teal-50);
+  color: var(--blue-dark);
+}
+
+/* Native WebView checkboxes can be clipped by the text inputs' padding,
+   background and large radius. Draw a full box inside the actual input. */
+input[type="checkbox"] {
+  -webkit-appearance: none;
+  appearance: none;
+  display: inline-grid;
+  place-content: center;
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid #8da1bb;
+  border-radius: 4px;
+  background: white;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+input[type="checkbox"]:hover {
+  border-color: var(--blue);
+}
+
+input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+input[type="checkbox"]:checked {
+  border-color: var(--blue-dark);
+  background: var(--blue-dark);
+}
+
+input[type="checkbox"]:checked::after {
+  content: "";
+  width: 8px;
+  height: 4px;
+  margin-top: -2px;
+  border-left: 2px solid white;
+  border-bottom: 2px solid white;
+  transform: rotate(-45deg);
+}
+
+@media (forced-colors: active) {
+  input[type="checkbox"] {
+    appearance: auto;
+  }
+
+  input[type="checkbox"]:checked::after {
+    content: none;
+  }
+}
+
+.conf-edit-row,
+.conf-columns {
+  display: grid;
+  align-items: start;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.8fr) 30px;
+}
+
+.conf-columns {
+  position: sticky;
+  z-index: 2;
+  top: -16px;
+  padding: 12px 0;
+  margin-top: -12px;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 680;
+  background: rgba(246, 250, 255, 0.96);
+}
+
+.column-help {
+  width: 18px;
+  height: 18px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 50%;
+  background: var(--glass-fill-strong);
+  border: 1px solid var(--blue-line);
+  color: var(--blue-dark);
+}
+
+.column-help:hover,
+.column-help:focus-visible {
+  color: white;
+  background: var(--blue);
+}
+
+.conf-edit-row {
+  margin-bottom: 12px;
+}
+
+.conf-edit-row input,
+.conf-edit-row textarea {
+  min-width: 0;
+  width: 100%;
+  border-radius: 11px;
+  font-family: inherit;
+  font-size: 13px;
+}
+
+.conf-edit-row textarea {
+  padding: 7px 10px;
+  min-height: 54px;
+  max-height: 320px;
+}
+
+.conf-edit-row .icon-button {
+  color: var(--red);
+  margin-top: 3px;
+}
+
+@media (max-width: 900px) {
+  .run-list {
+    max-height: min(54dvh, 540px);
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+}
+
+@media (max-width: 640px) {
+  .topbar-actions .button.admin-icon {
+    width: 35px;
+    flex-basis: 35px;
+  }
+
+  #adminModal {
+    padding: 10px;
+  }
+
+  .admin-modal {
+    max-height: calc(100dvh - 20px);
+  }
+
+  .admin-modal .modal-header,
+  .admin-body,
+  .admin-footer {
+    padding: 12px;
+  }
+
+  .admin-footer {
+    flex-wrap: wrap;
+  }
+
+  .admin-footer .modal-actions {
+    margin-left: auto;
+  }
+
+  .admin-modal .button.compact {
+    padding-inline: 10px;
+  }
+
+  .user-heading,
+  .user-initial {
+    display: none;
+  }
+
+  #userRows {
+    margin-top: 12px;
+  }
+
+  .user-row:not(.user-heading) {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+  }
+
+  .user-profile {
+    grid-column: 1 / -1;
+  }
+
+  .user-row time {
+    font-size: 11px;
+  }
+
+  .role-control {
+    gap: 5px;
+  }
+
+  .tag-option {
+    padding: 9px;
+  }
+
+  .conf-columns {
+    top: -12px;
+    grid-template-columns: repeat(3, 1fr);
+  }
+
+  .conf-edit-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 30px;
+    gap: 8px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .conf-edit-row textarea {
+    grid-column: 1 / -1;
+  }
+
+  .conf-edit-row .icon-button {
+    grid-column: 3;
+    grid-row: 1;
+  }
+}
+
+@media (max-width: 440px) {
+  .topbar-primary:has(#manageUsersButton:not([hidden])) .brand-area {
+    gap: 6px;
+  }
+
+  .topbar-primary:has(#manageUsersButton:not([hidden])) .brand-mark {
+    width: 32px;
+    height: 32px;
+    border-radius: 10px;
+    font-size: 18px;
+  }
+}
+
+@media (max-width: 420px) {
+  .topbar-actions .button.admin-icon {
+    width: 33px;
+    flex-basis: 33px;
+  }
+}
+
+@media (max-width: 399px) {
+  .topbar-primary:has(#manageUsersButton:not([hidden])) .brand-mark {
+    display: none;
+  }
+}
+
+@media (max-width: 350px) {
+  .topbar-primary .brand-title,
+  .topbar-primary .brand-kicker {
+    display: none;
+  }
+}
+
+.toast-host {
+  pointer-events: none;
+}
+
+body:has(#adminModal:not([hidden])) .toast-host {
+  visibility: hidden;
 }

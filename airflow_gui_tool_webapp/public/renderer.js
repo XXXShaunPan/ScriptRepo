@@ -30,6 +30,7 @@ const VIEWPORT_WARNING_THRESHOLD = {
   height: 640,
 };
 const MOBILE_VIEW_MEDIA_QUERY = "(max-width: 900px)";
+const RUN_PAGE_SIZE = 30;
 const ADD_DAG_TEMPLATES = {
   bash: "Bash 命令",
   python: "Python 调用",
@@ -46,6 +47,11 @@ const elements = {};
 const state = {
   config: null,
   dagConfFieldMapping: [],
+  renderedConf: null,
+  settingsEpoch: 0,
+  settingsTimer: null,
+  visibleTags: null,
+  availableTags: [],
   systemUsername: "",
   canToggleDag: false,
   lastView: {},
@@ -58,6 +64,11 @@ const state = {
   dagCodeText: "",
   staticTasks: [],
   dagRuns: [],
+  runPage: null,
+  dagRequest: 0,
+  runRequest: 0,
+  logRequest: 0,
+  logScrollTimer: null,
   selectedRun: null,
   taskInstances: [],
   selectedTask: null,
@@ -117,6 +128,12 @@ function cacheElements() {
     "addDagButton",
     "checkUpdateButton",
     "guideTipsButton",
+    "manageUsersButton",
+    "manageTagsButton",
+    "editDagConfButton",
+    "applyConfButton",
+    "confSyncStatus",
+    "adminModal",
     "dagCategoryBar",
     "mobileViewBar",
     "workspace",
@@ -219,37 +236,17 @@ async function init() {
 
   try {
     const initData = await api.getInit();
-    state.config = initData.config;
-    state.dagConfFieldMapping = state.config.dagConfFieldMapping || [];
-    state.systemUsername = state.config.systemUsername || "";
-    state.canToggleDag = Boolean(state.config.canToggleDag);
-    state.lastView = initData.state || {};
-    state.owner = state.lastView.owner || state.config.owner;
-    state.dagCategory = state.lastView.dagCategory || DAG_CATEGORY_ALL.key;
-    state.autoTail = state.lastView.autoTail !== false;
-    state.autoFollowTask = state.lastView.autoFollowTask !== false;
+    loadWorkspace(initData);
     state.workspaceLayout = normalizeWorkspaceLayout(
       state.lastView.workspaceLayout,
     );
 
-    elements.ownerInput.value = state.owner;
-    elements.runIdInput.placeholder = `${formatDagRunIdUsername()}_YYYYMMDD_HHMMSS`;
-    elements.autoTailToggle.checked = state.autoTail;
-    elements.autoFollowToggle.checked = state.autoFollowTask;
-    setMobileView(
-      state.isMobileViewport ? "dag" : state.lastView.mobileView || "dag",
-      { save: false },
-    );
-    renderAirflowServiceOptions();
     applyWorkspaceLayout();
     requestAnimationFrame(() => {
       clampAndApplyWorkspaceLayout({ save: false });
     });
 
     await refreshDags({ restore: true });
-    if (state.isMobileViewport) {
-      setMobileView("dag", { save: false });
-    }
   } catch (error) {
     if (!state.accessDenied) {
       showToast(`初始化失败：${error.message}`, "error");
@@ -267,6 +264,7 @@ async function init() {
 function showAccessDenied(message) {
   state.accessDenied = true;
   stopPolling();
+  window.clearTimeout(state.settingsTimer);
   window.clearTimeout(state.viewportResizeTimer);
   elements.appShell.hidden = true;
   document.querySelectorAll(".modal-backdrop").forEach((modal) => {
@@ -286,6 +284,20 @@ function bindEvents() {
     refreshDags({ restore: false }),
   );
   elements.guideTipsButton.addEventListener("click", openGuideTips);
+  window.hubAdmin?.bind();
+  elements.applyConfButton.addEventListener("click", () => renderDagConfFields({ force: true }));
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshSettings();
+  });
+  elements.runList.addEventListener("scroll", checkRunScroll, { passive: true });
+  elements.runList.addEventListener("click", handleRunClick);
+  elements.runList.addEventListener("keydown", (event) => {
+    if (event.target.closest("button") || !event.target.closest(".run-row")) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      handleRunClick(event);
+    }
+  });
   elements.addDagButton.addEventListener("click", openAddDagModal);
   elements.checkUpdateButton.addEventListener("click", () =>
     checkForUpdate({ manual: true }),
@@ -307,6 +319,7 @@ function bindEvents() {
   elements.dagSearchInput.addEventListener("input", (event) => {
     state.dagSearch = event.target.value.trim().toLowerCase();
     renderDagList();
+    queuePreferences({ dagSearch: event.target.value });
   });
   elements.dagCategoryBar.addEventListener("click", async (event) => {
     const button = event.target.closest(".category-button");
@@ -318,7 +331,7 @@ function bindEvents() {
     );
     renderDagCategories();
     renderDagList();
-    saveLastView({ dagCategory: state.dagCategory });
+    queuePreferences({ dagCategory: state.dagCategory });
     const visibleDags = getVisibleDags();
     const currentIsVisible = visibleDags.some(
       (dag) => dag.dag_id === state.selectedDag?.dag_id,
@@ -330,11 +343,11 @@ function bindEvents() {
       await selectDag(visibleDags[0]);
     } else {
       resetDetail();
+      saveLastView();
     }
   });
   elements.ownerInput.addEventListener("change", () => {
-    state.owner = elements.ownerInput.value.trim();
-    refreshDags({ restore: false });
+    refreshDags({ owner: elements.ownerInput.value.trim() });
   });
   elements.triggerForm.addEventListener("submit", triggerSelectedDag);
   elements.copyRunConfButton.addEventListener("click", copySelectedRunConf);
@@ -401,6 +414,10 @@ function bindEvents() {
       closeViewportWarning();
       return;
     }
+    if (!elements.adminModal.hidden) {
+      window.hubAdmin.close();
+      return;
+    }
     if (!elements.addDagModal.hidden) {
       closeAddDagModal();
       return;
@@ -460,11 +477,19 @@ function bindEvents() {
   });
   elements.autoTailToggle.addEventListener("change", (event) => {
     state.autoTail = event.target.checked;
-    saveLastView();
+    queuePreferences({ autoTail: state.autoTail });
+    if (!state.autoTail) rememberLogScroll();
   });
+  elements.logViewer.addEventListener("scroll", () => {
+    window.clearTimeout(state.logScrollTimer);
+    if (!state.autoTail && state.logText) {
+      state.logScrollTimer = window.setTimeout(rememberLogScroll, 220);
+    }
+  }, { passive: true });
+  window.addEventListener("pagehide", rememberLogScroll);
   elements.autoFollowToggle.addEventListener("change", (event) => {
     state.autoFollowTask = event.target.checked;
-    saveLastView();
+    queuePreferences({ autoFollowTask: state.autoFollowTask });
   });
   if (api.onUpdateEvent) {
     api.onUpdateEvent(handleUpdateEvent);
@@ -472,8 +497,10 @@ function bindEvents() {
   bindLiquidInteractions();
   bindWorkspaceResizers();
   window.addEventListener("resize", () => {
-    clampAndApplyWorkspaceLayout({ save: false });
     syncMobileViewForViewport();
+    clampAndApplyWorkspaceLayout({ save: false });
+    revealActiveCategory();
+    checkRunScroll();
     scheduleViewportSizeCheck();
   });
 }
@@ -487,7 +514,7 @@ function syncMobileViewForViewport() {
   const enteredMobile = mobileNow && !state.isMobileViewport;
   state.isMobileViewport = mobileNow;
   if (enteredMobile) {
-    setMobileView("dag", { save: false });
+    setMobileView(state.lastView.mobileView || "dag", { save: false });
   }
 }
 
@@ -574,8 +601,10 @@ function setMobileView(view, { save = true } = {}) {
         button.dataset.mobileView === normalized,
       );
     });
-  if (save) {
-    saveLastView({ mobileView: normalized });
+  if (normalized === "detail") requestAnimationFrame(checkRunScroll);
+  if (normalized === "log") requestAnimationFrame(restoreLogScroll);
+  if (save && state.isMobileViewport) {
+    queuePreferences({ mobileView: normalized });
   }
 }
 
@@ -761,7 +790,7 @@ function setWorkspacePaneWidths(widths, { save = false } = {}) {
   applyWorkspaceLayout(next);
   if (save) {
     state.workspaceLayout = next;
-    saveLastView({ workspaceLayout: next });
+    queuePreferences({ workspaceLayout: next });
   }
 }
 
@@ -837,7 +866,7 @@ function finishWorkspaceResize() {
       detail: Math.round(widths.detail),
     };
     state.workspaceLayout = next;
-    saveLastView({ workspaceLayout: next });
+    queuePreferences({ workspaceLayout: next });
   }
 
   resize.handle?.classList.remove("dragging");
@@ -872,12 +901,10 @@ function nudgeWorkspaceResize(kind, event) {
 }
 
 function clampAndApplyWorkspaceLayout({ save = false } = {}) {
-  const current = workspacePaneWidths();
-  if (!current) {
-    return;
-  }
-
-  setWorkspacePaneWidths(current, { save });
+  // A narrower viewport only clamps what we display, not the user's preferred widths.
+  if (window.innerWidth <= 1180 || state.workspaceResize) return;
+  const preferred = state.lastView.workspaceLayout;
+  if (preferred) setWorkspacePaneWidths(preferred, { save });
 }
 
 function setBusy(isBusy, text = "") {
@@ -911,48 +938,118 @@ function renderAirflowServiceOptions() {
     : "选择 Airflow 服务";
 }
 
+function loadWorkspace({ config, state: view = {} }) {
+  state.settingsEpoch++;
+  state.config = config;
+  state.lastView = view;
+  state.owner = view.owner ?? config.owner;
+  state.dagCategory = view.dagCategory || DAG_CATEGORY_ALL.key;
+  state.dagSearch = (view.dagSearch || "").trim().toLowerCase();
+  state.systemUsername = config.systemUsername || "";
+  state.autoTail = view.autoTail !== false;
+  state.autoFollowTask = view.autoFollowTask !== false;
+  state.canToggleDag = Boolean(config.canToggleDag);
+  state.visibleTags = config.visibleTags == null ? null : new Set(config.visibleTags);
+  state.dagConfFieldMapping = config.dagConfFieldMapping || [];
+  state.availableTags = config.availableTags || [];
+  state.renderedConf = null;
+  elements.ownerInput.value = state.owner;
+  elements.dagSearchInput.value = view.dagSearch || "";
+  elements.runIdInput.value = "";
+  elements.runIdInput.placeholder = `${formatDagRunIdUsername()}_YYYYMMDD_HHMMSS`;
+  elements.autoTailToggle.checked = state.autoTail;
+  elements.autoFollowToggle.checked = state.autoFollowTask;
+  setMobileView(view.mobileView || "dag", { save: false });
+  renderAirflowServiceOptions();
+  renderAdminControls();
+  scheduleSettingsCheck();
+}
+
+function renderAdminControls() {
+  const admin = state.canToggleDag;
+  elements.manageUsersButton.hidden = !admin;
+  elements.manageTagsButton.hidden = !admin;
+  elements.manageTagsButton.disabled = !state.availableTags.length && !state.visibleTags;
+  elements.editDagConfButton.hidden = !admin || !state.selectedDag;
+  const status = state.config?.dagConfStatus;
+  elements.editDagConfButton.disabled = status?.ready === false;
+  const pending = status?.pending?.includes(state.selectedDag?.dag_id);
+  const failed = pending && (status.writeFailed || status.readFailed);
+  const message = !status ? "" :
+    failed ? "待同步 · 后台重试中" :
+    pending ? "后台同步中" :
+    status.readFailed ? (status.ready ? "使用上次配置" : "配置暂不可用") :
+    !status.ready ? "配置加载中" : "";
+  elements.confSyncStatus.textContent = admin || !status?.ready ? message : "";
+  elements.confSyncStatus.classList.toggle("warning", Boolean(failed || status?.readFailed));
+  if (!admin && !elements.adminModal.hidden) window.hubAdmin.close();
+}
+
+function applySettings(settings, { forceConf = false } = {}) {
+  if (!state.config || state.accessDenied ||
+      (settings.serviceId && settings.serviceId !== state.config.serviceId)) return;
+  state.settingsEpoch++;
+  const previous = state.config;
+  state.config = { ...previous, ...settings };
+  if (settings.availableTags) state.availableTags = settings.availableTags;
+  const adminChanged = state.canToggleDag !== Boolean(state.config.authUser?.isAdmin);
+  state.canToggleDag = Boolean(state.config.authUser?.isAdmin);
+  const tags = state.config.visibleTags;
+  const tagsChanged = JSON.stringify(previous.visibleTags) !== JSON.stringify(tags);
+  if (tagsChanged || adminChanged) {
+    state.visibleTags = tags == null ? null : new Set(tags);
+    if (state.dags.length) ensureDagCategoryExists();
+    renderDagCategories();
+    renderDagList();
+  }
+  state.dagConfFieldMapping = state.config.dagConfFieldMapping || [];
+  renderDagConfFields({ force: forceConf });
+  scheduleSettingsCheck();
+}
+
+// This endpoint reads process memory only. Check a little sooner after a save
+// or during cold startup, without polling Google or replacing the whole page.
+function scheduleSettingsCheck() {
+  window.clearTimeout(state.settingsTimer);
+  if (!state.config || state.accessDenied) return;
+  const status = state.config.dagConfStatus;
+  const busy = status && !status.readFailed && !status.writeFailed &&
+    (!status.ready || status.pending?.length);
+  state.settingsTimer = window.setTimeout(refreshSettings, busy ? 2000 : 15000);
+}
+
+async function refreshSettings() {
+  if (!state.config || state.accessDenied) return;
+  window.clearTimeout(state.settingsTimer);
+  if (document.hidden) return;
+  const epoch = ++state.settingsEpoch;
+  try {
+    const settings = await api.getSettings();
+    if (epoch === state.settingsEpoch) applySettings(settings);
+  } catch {
+    // Transient network failures must not blank working forms or interrupted logs.
+  } finally {
+    if (epoch === state.settingsEpoch) scheduleSettingsCheck();
+  }
+}
+
 async function switchAirflowService(serviceId) {
   if (!serviceId || serviceId === state.config?.serviceId) {
     renderAirflowServiceOptions();
     return;
   }
-
   stopPolling();
+  state.dagRequest++;
   setBusy(true, "正在切换 Airflow");
   try {
+    await flushPreferences();
+    if (pendingPreferences) throw new Error("当前偏好尚未保存，请稍后重试。");
     const result = await api.switchAirflowService(serviceId);
-    state.config = result.config;
-    state.dagConfFieldMapping = state.config.dagConfFieldMapping || [];
-    state.systemUsername = state.config.systemUsername || state.systemUsername;
-    state.canToggleDag = Boolean(state.config.canToggleDag);
-    state.owner = state.config.owner;
     state.dags = [];
-    state.staticTasks = [];
-    state.dagRuns = [];
-    state.taskInstances = [];
-    state.taskTries = [];
-    state.selectedDag = null;
-    state.selectedRun = null;
-    state.selectedTask = null;
-    state.selectedTryNumber = null;
-    state.logText = "";
-    state.logMeta = { offset: 0, endOfLog: false };
-    elements.ownerInput.value = state.owner;
-    elements.runIdInput.placeholder = `${formatDagRunIdUsername()}_YYYYMMDD_HHMMSS`;
-    renderAirflowServiceOptions();
-    renderDagCategories();
     resetDetail();
-    saveLastView({
-      airflowServiceId: state.config.serviceId,
-      owner: state.owner,
-      selectedDagId: "",
-      selectedDagRunId: "",
-      selectedTaskId: "",
-      executionDate: "",
-      tryNumber: 1,
-      logOffset: 0,
-    });
-    await refreshDags({ restore: false });
+    loadWorkspace(result);
+    renderDagCategories();
+    await refreshDags({ restore: true });
     showToast(`已切换到 ${state.config.serviceLabel || state.config.baseUrl}`);
   } catch (error) {
     showToast(`切换 Airflow 失败：${error.message}`, "error");
@@ -975,55 +1072,42 @@ async function relogin() {
   }
 }
 
-async function refreshDags({ restore = false } = {}) {
+async function refreshDags({ restore = false, owner = state.owner } = {}) {
+  const request = ++state.dagRequest;
+  const view = { ...state.lastView };
   stopPolling();
-  setBusy(true, `正在加载 ${state.owner || "所有"}  的 DAG`);
+  setBusy(true, `正在加载 ${owner || "所有"} 的 DAG`);
   elements.dagList.innerHTML = `<div class="empty-state">加载 DAG 中...</div>`;
-  saveLastView({ owner: state.owner });
+  if (!restore) refreshSettings();
 
   try {
-    await reloadDagConfMapping();
-    const result = await api.listDags(state.owner);
+    const result = await api.listDags(owner);
+    if (request !== state.dagRequest) return;
+    state.owner = owner;
     state.dags = result.dags || [];
+    state.availableTags = result.availableTags || state.dags.flatMap(dag => dag.tags || []);
+    renderAdminControls();
     ensureDagCategoryExists();
     renderDagCategories();
     renderDagList();
-
-    const visibleDags = getVisibleDags();
-    const restoreDagId = restore
-      ? state.lastView.selectedDagId
-      : state.selectedDag?.dag_id;
-    const nextDag =
-      visibleDags.find((dag) => dag.dag_id === restoreDagId) ||
-      visibleDags.find((dag) => dag.dag_id === state.selectedDag?.dag_id) ||
-      visibleDags[0] ||
-      null;
-
-    if (nextDag) {
-      const restoreState = restore ? state.lastView : {};
-      await selectDag(nextDag, { restoreState });
+    const visible = getVisibleDags();
+    const targetId = restore ? view.selectedDagId : state.selectedDag?.dag_id;
+    const next = visible.find(dag => dag.dag_id === targetId) || visible[0];
+    if (next) {
+      await selectDag(next, {
+        restoreState: restore && next.dag_id === targetId ? view : {},
+        preserveView: true,
+      });
     } else {
       resetDetail();
+      saveLastView();
     }
   } catch (error) {
+    if (request !== state.dagRequest) return;
     renderError(elements.dagList, error);
     showToast(`DAG 加载失败：${error.message}`, "error");
   } finally {
-    setBusy(false);
-  }
-}
-
-async function reloadDagConfMapping() {
-  if (!api.reloadDagConfMapping) {
-    return;
-  }
-
-  try {
-    const result = await api.reloadDagConfMapping();
-    state.dagConfFieldMapping = result.dagConfFieldMapping || [];
-    renderDagConfFields();
-  } catch (error) {
-    showToast(`DAG conf 配置刷新失败：${error.message}`, "error");
+    if (request === state.dagRequest) setBusy(false);
   }
 }
 
@@ -1062,7 +1146,9 @@ function renderDagList() {
         >DAG Code</button>`,
       ].join("");
       const switchClass = dag.is_paused ? " paused" : " active";
-      const switchLabel = dag.is_paused ? "启用 DAG" : "暂停 DAG";
+      const switchLabel = state.canToggleDag
+        ? (dag.is_paused ? "启用 DAG" : "暂停 DAG")
+        : (dag.is_paused ? "已暂停 · 仅管理员可更改" : "已启用 · 仅管理员可更改");
       return `
         <div class="dag-row${activeClass}" role="button" tabindex="0" data-dag-id="${escapeAttr(
           dag.dag_id,
@@ -1072,6 +1158,7 @@ function renderDagList() {
             type="button"
             data-dag-switch-id="${escapeAttr(dag.dag_id)}"
             role="switch"
+            ${state.canToggleDag ? "" : "disabled"}
             aria-checked="${dag.is_paused ? "false" : "true"}"
             aria-label="${escapeAttr(switchLabel)}"
             title="${escapeAttr(switchLabel)}"
@@ -1149,6 +1236,17 @@ function renderDagCategories() {
     `;
     })
     .join("");
+  revealActiveCategory();
+}
+
+function revealActiveCategory() {
+  const bar = elements.dagCategoryBar;
+  const button = bar.querySelector(".category-button.active");
+  if (!button || !bar.clientWidth) return;
+  const bounds = bar.getBoundingClientRect();
+  const rect = button.getBoundingClientRect();
+  if (rect.left < bounds.left) bar.scrollLeft -= bounds.left - rect.left;
+  if (rect.right > bounds.right) bar.scrollLeft += rect.right - bounds.right;
 }
 
 function getVisibleDags() {
@@ -1162,15 +1260,14 @@ function getVisibleDags() {
 }
 
 function matchesDagCategory(dag, categoryKey) {
-  const normalizedCategory = normalizeDagCategoryKey(categoryKey);
-  if (normalizedCategory === "all") {
+  if (categoryKey === "all") {
     return true;
   }
-  if (normalizedCategory === "other") {
+  if (categoryKey === "other") {
     return !getDagTagValues(dag).length;
   }
   return getDagTagValues(dag).some(
-    (tag) => dagTagCategoryKey(tag) === normalizedCategory,
+    (tag) => dagTagCategoryKey(tag) === categoryKey,
   );
 }
 
@@ -1206,7 +1303,7 @@ function normalizeDagTag(tag) {
     .replace(/[\s_-]+/g, " ");
 }
 
-function getDagTagValues(dag) {
+function getDagTagValues(dag, { includeHidden = false } = {}) {
   return (dag?.tags || [])
     .map((tag) => {
       if (typeof tag === "string") {
@@ -1222,7 +1319,8 @@ function getDagTagValues(dag) {
       );
     })
     .map((tag) => String(tag || "").trim())
-    .filter((tag) => tag && !isEmailTag(tag));
+    .filter((tag) => tag && !isEmailTag(tag))
+    .filter(tag => includeHidden || !state.visibleTags || state.visibleTags.has(dagTagCategoryKey(tag)));
 }
 
 function isEmailTag(tag) {
@@ -1288,11 +1386,12 @@ function ensureDagCategoryExists() {
   const normalized = normalizeDagCategoryKey(state.dagCategory);
   if (normalized !== state.dagCategory) {
     state.dagCategory = normalized;
-    saveLastView({ dagCategory: state.dagCategory });
+    queuePreferences({ dagCategory: state.dagCategory });
   }
 }
 
-async function selectDag(dag, { restoreState = {} } = {}) {
+async function selectDag(dag, { restoreState = {}, preserveView = false } = {}) {
+  stopPolling();
   state.selectedDag = dag;
   state.staticTasks = [];
   state.dagRuns = [];
@@ -1304,71 +1403,161 @@ async function selectDag(dag, { restoreState = {} } = {}) {
   state.logText = "";
   state.logMeta = { offset: 0, endOfLog: false };
   renderDagList();
+  if (restoreState.selectedDagId) revealSelectedRow(elements.dagList);
   renderSelectedDag();
-  renderRuns();
   renderTasks();
   renderLog();
-  saveLastView({
-    selectedDagId: dag.dag_id,
-    selectedDagRunId: "",
-    selectedTaskId: "",
-    tryNumber: 1,
-    executionDate: "",
-  });
-  setMobileView("detail");
-
-  await refreshSelectedDag({ restoreState });
+  if (!restoreState.selectedDagRunId) saveLastView();
+  if (!preserveView) setMobileView("detail");
+  await refreshSelectedDag({ restoreState, preserveView });
 }
 
 async function refreshSelectedDag({
-  restoreState = {},
-  keepSelection = false,
+  restoreState = {}, keepSelection = false, preserveView = true,
 } = {}) {
-  if (!state.selectedDag) {
-    return;
-  }
+  if (!state.selectedDag) return;
+  stopPolling();
+  state.runRequest++;
   const dagId = state.selectedDag.dag_id;
-  elements.runList.innerHTML = `<div class="empty-state">加载 runs 中...</div>`;
-  elements.taskList.innerHTML = `<div class="empty-state">加载 Task Tries 中...</div>`;
+  // A new object invalidates both the first page and any old append request,
+  // including a refresh of the same DAG on the same service.
+  const page = { dagId, offset: 0, more: false, loading: true, ids: new Set() };
+  state.runPage = page;
+  const preferredId = restoreState.selectedDagRunId ||
+    (keepSelection && state.selectedRun?.dag_run_id);
+  elements.runList.scrollTop = 0;
+  elements.runList.innerHTML = '<div class="empty-state">加载 runs 中...</div>';
+  elements.taskList.innerHTML = '<div class="empty-state">加载 Task Tries 中...</div>';
 
   try {
     const [taskResult, runResult] = await Promise.all([
       api.listTasks(dagId),
-      api.listDagRuns(dagId, 30),
+      api.listDagRuns(dagId, RUN_PAGE_SIZE, 0),
     ]);
+    if (state.runPage !== page) return;
+    const runs = consumeRunPage(page, runResult);
+    let nextRun = runs.find(run => run.dag_run_id === preferredId);
+    if (!nextRun && preferredId) {
+      // Restore arbitrarily old runs in one request, not by walking all pages.
+      const previous = await api.getDagRun(dagId, preferredId).catch(() => null);
+      if (state.runPage !== page) return;
+      if (previous?.dag_run_id === preferredId) {
+        page.pinned = preferredId;
+        page.ids.add(preferredId);
+        runs.unshift(previous);
+        nextRun = previous;
+      }
+    }
     state.staticTasks = taskResult.tasks || [];
-    state.dagRuns = runResult.dag_runs || [];
+    state.dagRuns = runs;
+    page.loading = false;
     renderSelectedDag();
     renderRuns();
-
-    const preferredRunId =
-      restoreState.selectedDagRunId ||
-      (keepSelection && state.selectedRun?.dag_run_id);
-    const nextRun =
-      state.dagRuns.find((run) => run.dag_run_id === preferredRunId) ||
-      state.dagRuns[0] ||
-      null;
-
+    nextRun ||= runs[0];
     if (nextRun) {
+      const restored = nextRun.dag_run_id === preferredId;
       await selectRun(nextRun, {
-        preferredTaskId:
-          restoreState.selectedTaskId ||
-          (keepSelection && state.selectedTask?.task_id),
-        preferredTryNumber:
-          restoreState.tryNumber || (keepSelection && state.selectedTryNumber),
-        restored: Boolean(restoreState.selectedTaskId),
+        preferredTaskId: restored && (restoreState.selectedTaskId || state.selectedTask?.task_id),
+        preferredMapIndex: restored ? (restoreState.mapIndex ?? state.selectedTask?.map_index) : undefined,
+        preferredTryNumber: restored && (restoreState.tryNumber || state.selectedTryNumber),
+        restored: restored && Boolean(restoreState.selectedTaskId),
+        preserveView,
       });
-      if (restoreState.selectedTaskId) {
-        startPolling();
-      }
     } else {
+      state.selectedRun = null;
+      state.selectedTask = null;
       state.taskInstances = [];
+      state.taskTries = [];
+      state.logText = "";
       renderTasks();
       renderLog();
+      saveLastView();
     }
   } catch (error) {
+    if (state.runPage !== page) return;
+    page.loading = false;
+    renderError(elements.runList, error);
     renderError(elements.taskList, error);
     showToast(`当前 DAG 刷新失败：${error.message}`, "error");
+  }
+}
+
+function consumeRunPage(page, result) {
+  const rows = result.dag_runs || [];
+  const signature = JSON.stringify(rows.map(run => run.dag_run_id));
+  const next = result.next_offset ?? page.offset + rows.length;
+  const more = result.has_more ?? (result.total_entries != null
+    ? next < result.total_entries : rows.length === RUN_PAGE_SIZE);
+  page.more = Boolean(rows.length && more && next > page.offset && page.signature !== signature);
+  page.offset = next;
+  page.signature = signature;
+  return rows.filter(run => {
+    if (!run.dag_run_id || page.ids.has(run.dag_run_id)) return false;
+    page.ids.add(run.dag_run_id);
+    return true;
+  });
+}
+
+function checkRunScroll() {
+  const list = elements.runList;
+  const page = state.runPage;
+  if (!page?.more || page.loading || page.error || !list.clientHeight) return;
+  if (list.scrollHeight - list.clientHeight - list.scrollTop <= 36) loadMoreRuns();
+}
+
+async function loadMoreRuns() {
+  const page = state.runPage;
+  if (!page?.more || page.loading || state.accessDenied) return;
+  page.loading = true;
+  page.error = false;
+  renderRunFooter();
+  try {
+    const result = await api.listDagRuns(page.dagId, RUN_PAGE_SIZE, page.offset);
+    if (state.runPage !== page) return;
+    const runs = consumeRunPage(page, result);
+    state.dagRuns.push(...runs);
+    elements.runList.querySelector(".run-footer")?.insertAdjacentHTML(
+      "beforebegin", runs.map(runRowHtml).join(""),
+    );
+  } catch {
+    page.error = true;
+  } finally {
+    page.loading = false;
+    if (state.runPage === page) {
+      renderRunFooter();
+      requestAnimationFrame(checkRunScroll);
+    }
+  }
+}
+
+function renderRunFooter() {
+  const footer = elements.runList.querySelector(".run-footer");
+  const page = state.runPage;
+  if (!footer || !page) return;
+  footer.hidden = !page.more && state.dagRuns.length < RUN_PAGE_SIZE;
+  footer.disabled = page.loading || !page.more;
+  footer.textContent = page.error ? "加载失败，点击重试" :
+    page.loading ? "正在加载更早的记录…" :
+    page.more ? "加载更早的记录" : "已加载全部记录";
+}
+
+function handleRunClick(event) {
+  if (event.target.closest(".run-footer")) return loadMoreRuns();
+  const row = event.target.closest(".run-row");
+  if (!row) return;
+  const run = state.dagRuns.find(item => item.dag_run_id === row.dataset.runId);
+  if (!run) return;
+  if (event.target.closest("[data-conf-run-id]")) openRunConfModal(run);
+  else selectRun(run);
+}
+
+function revealSelectedRow(list) {
+  const row = list.querySelector(".active");
+  if (!row || !list.clientHeight) return;
+  const bounds = list.getBoundingClientRect();
+  const rect = row.getBoundingClientRect();
+  if (rect.top < bounds.top || rect.bottom > bounds.bottom) {
+    list.scrollTop += rect.top - bounds.top - 8;
   }
 }
 
@@ -1387,6 +1576,9 @@ function renderSelectedDag() {
 }
 
 function resetDetail() {
+  stopPolling();
+  state.runRequest++;
+  state.runPage = null;
   state.selectedDag = null;
   state.staticTasks = [];
   state.dagRuns = [];
@@ -1441,85 +1633,65 @@ async function toggleDagPaused(dag, control) {
   }
 }
 
-function renderRuns() {
+function runRowHtml(run) {
+  const activeClass =
+    run.dag_run_id === state.selectedRun?.dag_run_id ? " active" : "";
+  const confPreview = formatRunConfPreview(run.conf);
+  const confTitle = formatRunConfTitle(run.conf);
+  return `
+    <div class="run-row${activeClass}" role="button" tabindex="0" data-run-id="${escapeAttr(
+      run.dag_run_id,
+    )}">
+      <div class="run-row-main">
+        <span class="run-id" title="${escapeAttr(
+          run.dag_run_id,
+        )}">${escapeHtml(run.dag_run_id)}</span>
+        <span class="run-meta">${formatTime(
+          run.execution_date,
+        )} · ${formatTime(run.start_date)} · ${escapeHtml(
+          run.run_type || "-",
+        )}</span>
+        <span class="run-conf" data-conf-run-id="${escapeAttr(
+          run.dag_run_id,
+        )}" title="${escapeAttr(confTitle)}">${escapeHtml(
+          confPreview,
+        )}</span>
+        <span class="tag-row">${run.dag_run_id === state.runPage?.pinned ? '<span class="chip">上次查看</span>' : ""}<span class="chip run-state ${stateClass(
+          run.state,
+        )}">${escapeHtml(run.state || "unknown")}</span></span>
+      </div>
+      <button class="icon-button small run-conf-button" type="button" data-conf-run-id="${escapeAttr(
+        run.dag_run_id,
+      )}" title="查看并复制 Run Conf">
+        <svg><use href="#icon-copy"></use></svg>
+      </button>
+    </div>
+  `;
+}
+
+function renderRuns({ selectionOnly = false } = {}) {
   elements.runStatusText.textContent = state.selectedRun
     ? state.selectedRun.state
     : `${state.dagRuns.length} runs`;
-
   if (!state.dagRuns.length) {
-    elements.runList.innerHTML = `<div class="empty-state">暂无 run</div>`;
+    elements.runList.innerHTML = '<div class="empty-state">暂无 run</div>';
     return;
   }
-
-  elements.runList.innerHTML = state.dagRuns
-    .map((run) => {
-      const activeClass =
-        run.dag_run_id === state.selectedRun?.dag_run_id ? " active" : "";
-      const confPreview = formatRunConfPreview(run.conf);
-      const confTitle = formatRunConfTitle(run.conf);
-      return `
-        <div class="run-row${activeClass}" role="button" tabindex="0" data-run-id="${escapeAttr(
-          run.dag_run_id,
-        )}">
-          <div class="run-row-main">
-            <span class="run-id" title="${escapeAttr(
-              run.dag_run_id,
-            )}">${escapeHtml(run.dag_run_id)}</span>
-            <span class="run-meta">${formatTime(
-              run.execution_date,
-            )} · ${formatTime(run.start_date)} · ${escapeHtml(
-              run.run_type || "-",
-            )}</span>
-            <span class="run-conf" data-conf-run-id="${escapeAttr(
-              run.dag_run_id,
-            )}" title="${escapeAttr(confTitle)}">${escapeHtml(
-              confPreview,
-            )}</span>
-            <span class="tag-row"><span class="chip ${stateClass(
-              run.state,
-            )}">${escapeHtml(run.state || "unknown")}</span></span>
-          </div>
-          <button class="icon-button small run-conf-button" type="button" data-conf-run-id="${escapeAttr(
-            run.dag_run_id,
-          )}" title="查看并复制 Run Conf">
-            <svg><use href="#icon-copy"></use></svg>
-          </button>
-        </div>
-      `;
-    })
-    .join("");
-
-  elements.runList.querySelectorAll(".run-row").forEach((row) => {
-    const chooseRun = () => {
-      const run = state.dagRuns.find(
-        (item) => item.dag_run_id === row.dataset.runId,
-      );
-      if (run) {
-        selectRun(run);
-      }
-    };
-    row.addEventListener("click", chooseRun);
-    row.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        chooseRun();
-      }
-    });
-  });
-
-  elements.runList
-    .querySelectorAll(".run-conf-button, .run-conf")
-    .forEach((button) => {
-      button.addEventListener("click", (event) => {
-        event.stopPropagation();
-        const run = state.dagRuns.find(
-          (item) => item.dag_run_id === button.dataset.confRunId,
-        );
-        if (run) {
-          openRunConfModal(run);
-        }
-      });
-    });
+  if (selectionOnly && state.selectedRun) {
+    const row = elements.runList.querySelector(`[data-run-id="${CSS.escape(state.selectedRun.dag_run_id)}"]`);
+    if (row) {
+      elements.runList.querySelector(".run-row.active")?.classList.remove("active");
+      row.classList.add("active");
+      const chip = row.querySelector(".run-state");
+      chip.className = "chip run-state " + stateClass(state.selectedRun.state);
+      chip.textContent = state.selectedRun.state || "unknown";
+      return;
+    }
+  }
+  elements.runList.innerHTML = state.dagRuns.map(runRowHtml).join("") +
+    '<button class="run-footer" type="button" aria-live="polite"></button>';
+  renderRunFooter();
+  requestAnimationFrame(checkRunScroll);
 }
 
 function openRunConfModal(run) {
@@ -2210,6 +2382,7 @@ async function downloadUpdate() {
 
 function maybeOpenGuideTips() {
   if (
+    state.config &&
     !state.accessDenied &&
     !state.lastView.guideTipsSeen &&
     !state.viewportIsTooSmall &&
@@ -2221,6 +2394,7 @@ function maybeOpenGuideTips() {
 
 function openGuideTips() {
   elements.guideTipsModal.hidden = false;
+  queuePreferences({ guideTipsSeen: true });
   requestAnimationFrame(() => {
     elements.confirmGuideTipsButton?.focus();
   });
@@ -2231,13 +2405,6 @@ function closeGuideTips() {
     return;
   }
   elements.guideTipsModal.hidden = true;
-  if (!state.lastView.guideTipsSeen) {
-    state.lastView = {
-      ...state.lastView,
-      guideTipsSeen: true,
-    };
-    saveLastView({ guideTipsSeen: true });
-  }
 }
 
 async function copySelectedRunConf() {
@@ -2276,25 +2443,27 @@ async function copyText(text) {
 
 async function selectRun(
   run,
-  { preferredTaskId = "", preferredTryNumber = "", restored = false } = {},
+  { preferredTaskId = "", preferredMapIndex, preferredTryNumber = "", restored = false, preserveView = false } = {},
 ) {
+  stopPolling();
+  const request = ++state.runRequest;
   state.selectedRun = run;
   state.selectedTask = null;
   state.taskTries = [];
   state.selectedTryNumber = null;
   state.logText = "";
   state.logMeta = { offset: 0, endOfLog: false };
-  renderRuns();
+  renderRuns({ selectionOnly: true });
+  if (preserveView) revealSelectedRow(elements.runList);
   elements.taskList.innerHTML = `<div class="empty-state">加载 Task Tries 中...</div>`;
-  saveLastView({
-    selectedDagRunId: run.dag_run_id,
-    executionDate: run.execution_date,
-  });
+  if (!restored) saveLastView();
 
   try {
     await refreshTaskInstances();
+    if (request !== state.runRequest) return;
     const preferredTask = state.taskInstances.find(
-      (task) => task.task_id === preferredTaskId,
+      (task) => task.task_id === preferredTaskId &&
+        (preferredMapIndex == null || Number(task.map_index ?? -1) === Number(preferredMapIndex)),
     );
     const nextTask =
       preferredTask ||
@@ -2304,18 +2473,20 @@ async function selectRun(
     if (nextTask) {
       await selectTask(nextTask, {
         resetLog: true,
-        restored,
-        preferredTryNumber,
+        restored: restored && Boolean(preferredTask),
+        preferredTryNumber: preferredTask && preferredTryNumber,
+        preserveView,
       });
     } else {
       renderTasks();
       renderLog();
     }
 
-    if (!terminalStates.has(String(run.state || "").toLowerCase())) {
+    if (request === state.runRequest && !terminalStates.has(String(run.state || "").toLowerCase())) {
       startPolling();
     }
   } catch (error) {
+    if (request !== state.runRequest) return;
     renderError(elements.taskList, error);
     showToast(`Task instance 加载失败：${error.message}`, "error");
   }
@@ -2326,10 +2497,12 @@ async function refreshTaskInstances() {
     state.taskInstances = [];
     return;
   }
+  const request = state.runRequest;
   const result = await api.listTaskInstances(
     state.selectedDag.dag_id,
     state.selectedRun.dag_run_id,
   );
+  if (request !== state.runRequest) return;
   state.taskInstances = result.task_instances || [];
   renderTasks();
 }
@@ -2401,6 +2574,8 @@ async function refreshTaskTries() {
     return;
   }
 
+  const task = state.selectedTask;
+  const request = state.runRequest;
   try {
     const result = await api.listTaskTries(
       state.selectedDag.dag_id,
@@ -2408,8 +2583,10 @@ async function refreshTaskTries() {
       state.selectedTask.task_id,
       state.selectedTask.map_index,
     );
+    if (request !== state.runRequest || task !== state.selectedTask) return;
     state.taskTries = result.task_tries || [];
   } catch (error) {
+    if (request !== state.runRequest || task !== state.selectedTask) return;
     state.taskTries = buildFallbackTaskTries(state.selectedTask);
     showToast(
       `Task Tries 加载失败，已用 try_number 兜底：${error.message}`,
@@ -2433,8 +2610,9 @@ function buildFallbackTaskTries(task) {
 
 async function selectTask(
   task,
-  { resetLog = true, restored = false, preferredTryNumber = "" } = {},
+  { resetLog = true, restored = false, preferredTryNumber = "", preserveView = false } = {},
 ) {
+  const request = state.runRequest;
   const isSameTask = task.task_id === state.selectedTask?.task_id;
   state.selectedTask = task;
   if (resetLog) {
@@ -2449,6 +2627,7 @@ async function selectTask(
   );
   renderTasks();
   await refreshTaskTries();
+  if (request !== state.runRequest || task !== state.selectedTask) return;
   const nextTry =
     state.taskTries.find(
       (taskTry) => Number(taskTry.try_number || 1) === desiredTryNumber,
@@ -2457,6 +2636,7 @@ async function selectTask(
     task;
   state.selectedTryNumber = Number(nextTry.try_number || desiredTryNumber || 1);
   renderTasks();
+  if (preserveView) revealSelectedRow(elements.taskList);
   renderLog();
   saveLastView({
     selectedTaskId: task.task_id,
@@ -2471,14 +2651,17 @@ async function selectTask(
 
   if (state.selectedRun) {
     await loadLog({ reset: true });
-    setMobileView("log");
+    if (request !== state.runRequest) return;
+    if (!preserveView) setMobileView("log");
     if (restored) {
+      requestAnimationFrame(restoreLogScroll);
       showToast("已恢复上一次查看的 task log");
     }
   }
 }
 
 async function selectTry(taskTry, { resetLog = true } = {}) {
+  const request = state.runRequest;
   state.selectedTryNumber = Math.max(1, Number(taskTry.try_number || 1));
   if (resetLog) {
     state.logText = "";
@@ -2488,7 +2671,7 @@ async function selectTry(taskTry, { resetLog = true } = {}) {
   renderLog();
   saveLastView({ tryNumber: state.selectedTryNumber, logOffset: 0 });
   await loadLog({ reset: true });
-  setMobileView("log");
+  if (request === state.runRequest) setMobileView("log");
 }
 
 async function triggerSelectedDag(event) {
@@ -2506,15 +2689,22 @@ async function triggerSelectedDag(event) {
   }
 
   state.isTriggering = true;
+  const page = state.runPage;
+  const dagId = state.selectedDag.dag_id;
   elements.triggerButton.disabled = true;
   stopPolling();
 
   try {
     const runId = elements.runIdInput.value.trim() || buildDefaultDagRunId();
-    const run = await api.triggerDag(state.selectedDag.dag_id, conf, runId);
-    elements.runIdInput.value = "";
+    const run = await api.triggerDag(dagId, conf, runId);
     showToast(`已触发 ${run.dag_run_id}`);
-    await api.notify(`Airflow DAG 已触发：${state.selectedDag.dag_id}`);
+    await api.notify(`Airflow DAG 已触发：${dagId}`);
+    if (state.runPage !== page) return;
+    elements.runIdInput.value = "";
+    if (page && !page.ids.has(run.dag_run_id)) {
+      page.ids.add(run.dag_run_id);
+      if (!page.loading) page.offset++;
+    }
 
     state.dagRuns = [
       run,
@@ -2522,7 +2712,6 @@ async function triggerSelectedDag(event) {
     ];
     renderRuns();
     await selectRun(run);
-    startPolling();
   } catch (error) {
     if (isDagTriggerLimitError(error)) {
       const message = formatDagTriggerLimitMessage(error);
@@ -2589,9 +2778,32 @@ function getConfFieldConfig(dagId) {
   }));
 }
 
-function renderDagConfFields() {
+function renderDagConfFields({ force = false } = {}) {
+  renderAdminControls();
   const dagId = state.selectedDag?.dag_id || "";
   const fields = getConfFieldConfig(dagId);
+  const sameDag = state.renderedConf?.dagId === dagId;
+  const signature = JSON.stringify(fields);
+  elements.applyConfButton.hidden = true;
+  if (sameDag && state.renderedConf.signature === signature) return;
+  const values = new Map();
+  if (sameDag) {
+    for (const input of elements.mappedConfFields.querySelectorAll("[data-conf-key]")) {
+      if (input.value) values.set(input.dataset.confKey, input.value);
+    }
+    const jsonDraft = !elements.confJsonField.hidden &&
+      !["", "{}"].includes(elements.confInput.value.trim());
+    // Never destroy a draft or change its submitted keys behind the user's back.
+    if (!force && (values.size || jsonDraft ||
+        elements.mappedConfFields.contains(document.activeElement) ||
+        document.activeElement === elements.confInput)) {
+      elements.applyConfButton.hidden = false;
+      return;
+    }
+  } else {
+    elements.confInput.value = "{}";
+  }
+  state.renderedConf = { dagId, fields, signature };
   if (!fields.length) {
     elements.mappedConfFields.hidden = true;
     elements.mappedConfFields.innerHTML = "";
@@ -2602,7 +2814,6 @@ function renderDagConfFields() {
   elements.confJsonField.hidden = true;
   elements.mappedConfFields.hidden = false;
   elements.mappedConfFields.innerHTML = `
-    <div class="mapped-conf-title">dag_run conf</div>
     <div class="mapped-conf-grid">
       ${fields
         .map(
@@ -2612,6 +2823,7 @@ function renderDagConfFields() {
                 <input
                   type="text"
                   data-conf-key="${escapeAttr(field.key)}"
+                  value="${escapeAttr(values.get(field.key) || "")}"
                   placeholder="请输入 ${escapeAttr(field.alias)}"
                   aria-label="${escapeAttr(field.alias)}"
                   autocomplete="off"
@@ -2639,8 +2851,7 @@ function renderConfFieldTip(field) {
 }
 
 function buildDagRunConf() {
-  const dagId = state.selectedDag?.dag_id || "";
-  const fields = getConfFieldConfig(dagId);
+  const fields = state.renderedConf?.fields || [];
   if (!fields.length) {
     let conf;
     try {
@@ -2656,7 +2867,7 @@ function buildDagRunConf() {
     return conf;
   }
 
-  const conf = {};
+  const conf = Object.create(null);
   for (const field of fields) {
     const input = findConfInput(field.key);
     const value = input?.value.trim() || "";
@@ -2767,6 +2978,7 @@ async function pollSelectedRun() {
     return;
   }
   state.pollInFlight = true;
+  const request = state.runRequest;
 
   try {
     const dagId = state.selectedDag.dag_id;
@@ -2775,6 +2987,7 @@ async function pollSelectedRun() {
       api.getDagRun(dagId, runId),
       refreshTaskInstances(),
     ]);
+    if (request !== state.runRequest) return;
     state.selectedRun = {
       ...state.selectedRun,
       ...freshRun,
@@ -2785,23 +2998,26 @@ async function pollSelectedRun() {
 
     const activeTask = pickCurrentTask(state.taskInstances);
     const selectedFreshTask = state.taskInstances.find(
-      (task) => task.task_id === state.selectedTask?.task_id,
+      (task) => task.task_id === state.selectedTask?.task_id &&
+        (task.map_index ?? -1) === (state.selectedTask.map_index ?? -1),
     );
     if (
       state.autoFollowTask &&
       activeTask &&
       activeTask.task_id !== state.selectedTask?.task_id
     ) {
-      await selectTask(activeTask, { resetLog: true });
+      await selectTask(activeTask, { resetLog: true, preserveView: true });
     } else if (selectedFreshTask) {
       state.selectedTask = selectedFreshTask;
       await refreshTaskTries();
+      if (request !== state.runRequest) return;
       await loadLog({ reset: false });
     } else if (activeTask) {
-      await selectTask(activeTask, { resetLog: true });
+      await selectTask(activeTask, { resetLog: true, preserveView: true });
     }
 
-    renderRuns();
+    if (request !== state.runRequest) return;
+    renderRuns({ selectionOnly: true });
     renderLogHeader();
     saveLastView();
 
@@ -2809,10 +3025,12 @@ async function pollSelectedRun() {
       terminalStates.has(String(state.selectedRun.state || "").toLowerCase())
     ) {
       await loadLog({ reset: false });
+      if (request !== state.runRequest) return;
       stopPolling();
       showToast(`Run 已结束：${state.selectedRun.state}`);
     }
   } catch (error) {
+    if (request !== state.runRequest) return;
     showToast(`自动刷新失败：${error.message}`, "error");
   } finally {
     state.pollInFlight = false;
@@ -2825,6 +3043,8 @@ async function loadLog({ reset = false } = {}) {
     return;
   }
 
+  const runRequest = state.runRequest;
+  const logRequest = ++state.logRequest;
   const offset = reset ? 0 : Number(state.logMeta.offset || 0);
   const params = {
     dagId: state.selectedDag.dag_id,
@@ -2843,6 +3063,7 @@ async function loadLog({ reset = false } = {}) {
 
   try {
     const result = await api.getTaskLog(params);
+    if (runRequest !== state.runRequest || logRequest !== state.logRequest) return;
     const nextOffset = Number(result.next_offset ?? offset);
     const logChunk = stripAnsi(String(result.log || ""));
 
@@ -2862,6 +3083,7 @@ async function loadLog({ reset = false } = {}) {
     renderLog();
     saveLastView({ logOffset: nextOffset });
   } catch (error) {
+    if (runRequest !== state.runRequest || logRequest !== state.logRequest) return;
     state.logText = state.logText || `日志加载失败：${error.message}`;
     renderLog();
     showToast(`日志加载失败：${error.message}`, "error");
@@ -2894,6 +3116,21 @@ function pickCurrentTask(tasks) {
   })[0];
 }
 
+function rememberLogScroll() {
+  const log = elements.logViewer;
+  if (state.autoTail || !state.logText || !log.clientHeight || getLogSearchQuery()) return;
+  queuePreferences({
+    logScrollTop: Math.max(0, Math.round(log.scrollTop)),
+    logScrollLeft: Math.max(0, Math.round(log.scrollLeft)),
+  });
+}
+
+function restoreLogScroll() {
+  if (state.autoTail || !state.logText || getLogSearchQuery()) return;
+  elements.logViewer.scrollTop = state.lastView.logScrollTop || 0;
+  elements.logViewer.scrollLeft = state.lastView.logScrollLeft || 0;
+}
+
 function renderLog({ keepScroll = false, scrollToMatch = false } = {}) {
   const previousScrollTop = elements.logViewer.scrollTop;
   const previousScrollLeft = elements.logViewer.scrollLeft;
@@ -2906,7 +3143,7 @@ function renderLog({ keepScroll = false, scrollToMatch = false } = {}) {
   const hasActiveLogSearch = Boolean(getLogSearchQuery());
   if (scrollToMatch) {
     requestAnimationFrame(scrollActiveLogMatchIntoView);
-  } else if (keepScroll || hasActiveLogSearch) {
+  } else if (keepScroll || hasActiveLogSearch || !state.autoTail) {
     requestAnimationFrame(() => {
       elements.logViewer.scrollTop = previousScrollTop;
       elements.logViewer.scrollLeft = previousScrollLeft;
@@ -3087,6 +3324,7 @@ function isLogSearchShortcut(event) {
 
 function isAnyModalOpen() {
   return [
+    elements.adminModal,
     elements.runConfModal,
     elements.dagCodeModal,
     elements.addDagModal,
@@ -3215,7 +3453,53 @@ function saveLastView(extra = {}) {
     ...extra,
   };
 
-  api.saveState(patch).catch(() => {});
+  const identity = ["selectedDagId", "selectedDagRunId", "selectedTaskId", "mapIndex", "tryNumber"];
+  if (identity.some(key => patch[key] !== state.lastView[key])) {
+    window.clearTimeout(state.logScrollTimer);
+    patch.logScrollTop = 0;
+    patch.logScrollLeft = 0;
+  }
+  queuePreferences(patch);
+}
+
+// Coalesce changes while a save is in flight. A slow log-offset save must
+// never arrive after a newer selection and revert it.
+let pendingPreferences = null;
+let savingPreferences = null;
+
+function queuePreferences(values) {
+  if (!state.config || state.accessDenied) return;
+  const changed = Object.entries(values).filter(([key, value]) =>
+    JSON.stringify(state.lastView[key]) !== JSON.stringify(value));
+  if (!changed.length) return;
+  const patch = Object.fromEntries(changed);
+  state.lastView = { ...state.lastView, ...patch };
+  pendingPreferences = {
+    ...pendingPreferences, ...patch, airflowServiceId: state.config.serviceId,
+  };
+  flushPreferences();
+}
+
+function flushPreferences() {
+  if (savingPreferences) return savingPreferences;
+  if (!pendingPreferences) return;
+  savingPreferences = (async () => {
+    while (pendingPreferences && !state.accessDenied) {
+      const patch = pendingPreferences;
+      pendingPreferences = null;
+      try {
+        await api.saveState(patch);
+      } catch (error) {
+        showToast(`偏好未保存：${error.message}`, "error");
+        if (patch.airflowServiceId === state.config?.serviceId && error.status !== 409) {
+          pendingPreferences = { ...patch, ...pendingPreferences };
+          window.setTimeout(flushPreferences, 10000);
+        }
+        break;
+      }
+    }
+  })().finally(() => { savingPreferences = null; });
+  return savingPreferences;
 }
 
 function renderError(container, error) {
@@ -3249,7 +3533,7 @@ function formatTime(value) {
   }
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) {
-    return value;
+    return "-";
   }
   return date.toLocaleString();
 }

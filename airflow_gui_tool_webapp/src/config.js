@@ -67,30 +67,23 @@ function parseEnvContent(content) {
   return env;
 }
 
-function envFileCandidates(fileName) {
-  const explicitPath =
-    fileName === ".env"
-      ? process.env.AIRFLOW_WEBAPP_ENV_PATH
-      : process.env.DAG_CONF_ENV_PATH;
+function envFileCandidates() {
   const candidates = [
-    path.join(__dirname, "..", fileName),
-    path.join(process.cwd(), fileName),
-    ...(fileName === ".env"
-      ? [
-          path.join(__dirname, "..", ".env.local"),
-          path.join(process.cwd(), ".env.local"),
-        ]
-      : []),
-    explicitPath || "",
+    path.join(__dirname, "..", ".env"),
+    path.join(process.cwd(), ".env"),
+    path.join(__dirname, "..", ".env.local"),
+    path.join(process.cwd(), ".env.local"),
+    path.join(__dirname, "..", ".env.sheets.local"),
+    process.env.AIRFLOW_WEBAPP_ENV_PATH || "",
   ];
   return [
     ...new Set(candidates.filter(Boolean).map((item) => path.resolve(item))),
   ];
 }
 
-function parseEnvFile(fileName) {
+function parseEnvFile() {
   const env = {};
-  for (const envPath of envFileCandidates(fileName)) {
+  for (const envPath of envFileCandidates()) {
     if (fs.existsSync(envPath)) {
       Object.assign(env, parseEnvContent(fs.readFileSync(envPath, "utf8")));
     }
@@ -99,7 +92,7 @@ function parseEnvFile(fileName) {
 }
 
 function loadDotEnv() {
-  const env = parseEnvFile(".env");
+  const env = parseEnvFile();
   for (const [key, value] of Object.entries(env)) {
     if (!process.env[key]) {
       process.env[key] = value;
@@ -321,71 +314,6 @@ function parseDagConfMappingFromEnv(env) {
   }
 }
 
-function mergeDagConfMappings(...mappingGroups) {
-  const merged = new Map();
-  for (const group of mappingGroups) {
-    for (const mapping of group) {
-      const previous = merged.get(mapping.dag_name) || {};
-      const next = {
-        ...previous,
-        ...mapping,
-      };
-      if (!mapping.tips && previous.tips) {
-        next.tips = previous.tips;
-      }
-      merged.set(mapping.dag_name, next);
-    }
-  }
-  return [...merged.values()];
-}
-
-function remoteEnvRequestUrl(url) {
-  const nextUrl = new URL(url);
-  nextUrl.searchParams.set("_airflow_webapp_ts", String(Date.now()));
-  return nextUrl.toString();
-}
-
-async function parseEnvUrl(url) {
-  const remoteUrl = String(url || "").trim();
-  if (!/^https?:\/\//i.test(remoteUrl)) {
-    return {};
-  }
-
-  try {
-    const response = await fetch(remoteEnvRequestUrl(remoteUrl), {
-      headers: {
-        Accept: "text/plain",
-        "Cache-Control": "no-cache",
-        Pragma: "no-cache",
-        "User-Agent": "airflow-gui-tool-webapp",
-      },
-    });
-    if (!response.ok) {
-      throw new Error(`${response.status} ${response.statusText}`);
-    }
-    return parseEnvContent(await response.text());
-  } catch (error) {
-    console.warn(`Remote DAG conf env failed, using local fallback: ${error.message}`);
-    return {};
-  }
-}
-
-async function loadDagConfFieldMapping() {
-  const dagConfEnv = parseEnvFile(".dag-conf.env");
-  const remoteDagConfEnv = await parseEnvUrl(
-    process.env.DAG_CONF_ENV_URL ||
-      process.env.DAG_CONF_MAPPING_URL ||
-      dagConfEnv.DAG_CONF_ENV_URL ||
-      dagConfEnv.DAG_CONF_MAPPING_URL ||
-      "",
-  );
-  return mergeDagConfMappings(
-    parseDagConfMappingFromEnv(dagConfEnv),
-    parseDagConfMappingFromEnv(remoteDagConfEnv),
-    parseDagConfMappingFromEnv(process.env),
-  );
-}
-
 loadDotEnv();
 
 const airflowServices = parseAirflowServices();
@@ -445,7 +373,12 @@ module.exports = {
   defaultAirflowServiceId: activeAirflowService.id,
   dataDir,
   cookieDir: path.join(dataDir, "airflow-cookies"),
-  loadDagConfFieldMapping,
+  dagConfSheet: {
+    spreadsheetId: process.env.DAG_CONF_SPREADSHEET_ID || "1wxiGNoDxeGqhyiNlC7YenPk1k2ceQCNw2SN1SefqNG8",
+    sheetName: process.env.DAG_CONF_SHEET_NAME || "dag_run_conf",
+    credentialsPath: process.env.GOOGLE_APPLICATION_CREDENTIALS || process.env.DAG_CONF_CREDENTIALS_PATH || "",
+    clientKey: process.env.GOOGLE_APPLICATION_CREDENTIALS ? "" : process.env.DAG_CONF_CLIENT_KEY || "",
+  },
   parseEnvContent,
   parseSeaTalkApps,
   parseAirflowServices,

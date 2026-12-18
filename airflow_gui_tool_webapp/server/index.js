@@ -5,11 +5,12 @@ const express = require("express");
 const session = require("express-session");
 const config = require("../src/config");
 const { AirflowClient } = require("../src/airflowClient");
-const stateStore = require("../src/stateStore");
+const { StateStore } = require("../src/stateStore");
+const { DagConfCache } = require("../src/dagConfCache");
+const { DagConfSheet } = require("../src/dagConfSheet");
 const {
   SeaTalkAuth,
   hasLovitoEmail,
-  isAdminUser,
   publicUser,
 } = require("./seatalkAuth");
 const packageJson = require("../package.json");
@@ -26,8 +27,11 @@ function rejectEmailAccess(req, res) {
 }
 
 async function completeLogin(req, res, appConfig, profile, authMode) {
+  const { stateStore } = req.app.locals;
   req.session.user = profile;
   req.session.authMode = authMode;
+  const saved = stateStore.readState(profile);
+  req.session.airflowServiceId = findAirflowService(appConfig, saved.airflowServiceId).id;
   try {
     await new Promise((resolve, reject) => {
       req.session.save((error) => error ? reject(error) : resolve());
@@ -39,7 +43,13 @@ async function completeLogin(req, res, appConfig, profile, authMode) {
     throw error;
   }
 
-  const user = publicUser(profile, appConfig.seatalk.adminEmployeeCodes);
+  let user;
+  try {
+    user = await stateStore.visit(profile);
+  } catch (error) {
+    req.session.destroy(() => {});
+    throw error;
+  }
   console.info(
     authMode === "seatalk"
       ? "[SeaTalk SSO] authentication succeeded:"
@@ -117,37 +127,41 @@ function requireAuth(req, res, next) {
   next();
 }
 
-function requireAdmin(appConfig) {
-  return (req, res, next) => {
-    // if (!isAdminUser(req.session.user, appConfig.seatalk.adminEmployeeCodes)) {
-    //   res.status(403).json({
-    //     error: "FORBIDDEN",
-    //     message: "Only configured SeaTalk admins can perform this action.",
-    //   });
-    //   return;
-    // }
-    next();
-  };
+function requireAdmin(req, res, next) {
+  req.app.locals.stateStore.assertAdmin(req.session.user);
+  next();
 }
 
 function activeServiceId(appConfig, req) {
   return req.session.airflowServiceId || appConfig.defaultAirflowServiceId;
 }
 
-function publicConfig(appConfig, dagConfFieldMapping, req, getClient, seatalkAuth) {
+function workspaceSettings(req, serviceId) {
+  const { stateStore, dagConf, tagCatalog } = req.app.locals;
+  const authUser = stateStore.identity(req.session.user);
+  return {
+    serviceId,
+    authUser,
+    canToggleDag: authUser.isAdmin,
+    visibleTags: stateStore.visibleTags(serviceId),
+    ...(authUser.isAdmin && { availableTags: tagCatalog.get(serviceId) }),
+    dagConfFieldMapping: dagConf.mapping,
+    dagConfStatus: dagConf.status,
+  };
+}
+
+function publicConfig(appConfig, req, getClient, seatalkAuth) {
   const service = findAirflowService(
     appConfig,
     activeServiceId(appConfig, req),
   );
   const client = getClient(service.id);
-  const user = publicUser(
-    req.session.user,
-    appConfig.seatalk.adminEmployeeCodes,
-  );
+  const settings = workspaceSettings(req, service.id);
+  const user = settings.authUser;
   return {
     ...client.publicConfig,
     services: publicAirflowServices(appConfig),
-    dagConfFieldMapping,
+    ...settings,
     appVersion: packageJson.version,
     update: {
       mode: "web",
@@ -160,9 +174,7 @@ function publicConfig(appConfig, dagConfFieldMapping, req, getClient, seatalkAut
       user?.name ||
       user?.employeeCode ||
       "",
-    canToggleDag: Boolean(user?.isAdmin),
     defaultServiceId: appConfig.defaultAirflowServiceId,
-    authUser: user,
     seatalk: {
       configured: seatalkAuth.isConfigured(),
       devAuthAvailable: Boolean(appConfig.auth.allowDevAuth),
@@ -178,8 +190,13 @@ async function createApp(options = {}) {
 
   fs.mkdirSync(appConfig.cookieDir, { recursive: true });
 
-  let dagConfFieldMapping =
-    options.dagConfFieldMapping || (await appConfig.loadDagConfFieldMapping());
+  const dataDir = appConfig.dataDir || appConfig.cookieDir;
+  const stateStore = await StateStore.open(dataDir, profile =>
+    publicUser(profile, appConfig.seatalk.adminEmployeeCodes));
+  const sheet = appConfig.dagConfSheet;
+  const dagConf = sheet
+    ? await DagConfCache.open(dataDir, sheet, options.sheetClient || new DagConfSheet(sheet))
+    : { mapping: options.dagConfFieldMapping || [], status: { ready: false, pending: [] } };
   const seatalkAuth =
     options.seatalkAuth || new SeaTalkAuth(appConfig.seatalk || {});
   const clientCache = new Map();
@@ -206,6 +223,11 @@ async function createApp(options = {}) {
   }
 
   const app = express();
+  app.locals.stateStore = stateStore;
+  app.locals.dagConf = dagConf;
+  app.locals.tagCatalog = new Map();
+  // Service readiness and all browser requests are independent of Google latency.
+  dagConf.start?.();
   app.disable("x-powered-by");
   app.use(express.json({ limit: "2mb" }));
   app.use(
@@ -236,7 +258,7 @@ async function createApp(options = {}) {
     res.set("Cache-Control", "no-store");
     res.json({
       authenticated: Boolean(req.session.user),
-      user: publicUser(req.session.user, appConfig.seatalk.adminEmployeeCodes),
+      user: stateStore.identity(req.session.user),
       seatalkConfigured: seatalkAuth.isConfigured(),
       seatalkAppCount: seatalkAuth.configuredAppCount ?? (seatalkAuth.isConfigured() ? 1 : 0),
       devAuthAvailable: Boolean(appConfig.auth.allowDevAuth),
@@ -290,35 +312,65 @@ async function createApp(options = {}) {
     "/api/init",
     requireAuth,
     asyncHandler(async (req, res) => {
+      res.set("Cache-Control", "no-store");
+      await stateStore.visit(req.session.user, { onlyIfStale: true });
       res.json({
-        config: publicConfig(
-          appConfig, dagConfFieldMapping, req, getClient, seatalkAuth,
-        ),
-        state: stateStore.readState(req.session),
+        config: publicConfig(appConfig, req, getClient, seatalkAuth),
+        state: stateStore.readState(req.session.user, activeServiceId(appConfig, req)),
       });
     }),
   );
 
-  app.post(
-    "/api/reload-dag-conf-mapping",
-    requireAuth,
-    asyncHandler(async (_req, res) => {
-      dagConfFieldMapping = await appConfig.loadDagConfFieldMapping();
-      res.json({ dagConfFieldMapping });
-    }),
-  );
+  app.get("/api/settings", requireAuth, (req, res) => {
+    res.set("Cache-Control", "private, no-cache");
+    res.json(workspaceSettings(req, activeServiceId(appConfig, req)));
+  });
+
+  // Old WebViews still POST on refresh; this is strictly a memory read.
+  app.post("/api/reload-dag-conf-mapping", requireAuth, (_req, res) => {
+    res.json({ dagConfFieldMapping: dagConf.mapping });
+  });
+
+  app.get("/api/admin/users", requireAuth, requireAdmin, (_req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.json({ users: stateStore.listUsers() });
+  });
+
+  app.patch("/api/admin/users/:id", requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+    const user = await stateStore.setRole(req.session.user, req.params.id, req.body?.role);
+    res.json({ user, authUser: stateStore.identity(req.session.user) });
+  }));
+
+  app.put("/api/admin/tags", requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+    const serviceId = activeServiceId(appConfig, req);
+    if (req.body?.serviceId !== serviceId) {
+      return res.status(409).json({ error: "SERVICE_CHANGED", message: "当前 Airflow 服务已切换。" });
+    }
+    const visibleTags = await stateStore.setVisibleTags(req.session.user, serviceId, req.body?.visibleTags);
+    res.json({ serviceId, visibleTags });
+  }));
+
+  app.put("/api/admin/dag-conf/:dagId", requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+    if (!dagConf.save) {
+      return res.status(503).json({ error: "DAG_CONF_UNAVAILABLE", message: "未配置 Google Sheet。" });
+    }
+    await dagConf.save(req.params.dagId, req.body?.fields, req.body?.revision);
+    res.status(202).json(workspaceSettings(req, activeServiceId(appConfig, req)));
+  }));
 
   app.post(
     "/api/airflow/switch-service",
     requireAuth,
     asyncHandler(async (req, res) => {
       const service = findAirflowService(appConfig, req.body?.serviceId);
+      if (service.id !== req.body?.serviceId) {
+        return res.status(400).json({ error: "UNKNOWN_SERVICE", message: "未找到该 Airflow 服务。" });
+      }
+      const state = await stateStore.savePatch(req.session.user, service.id, {});
       req.session.airflowServiceId = service.id;
-      stateStore.savePatch(req.session, { airflowServiceId: service.id });
       res.json({
-        config: publicConfig(
-          appConfig, dagConfFieldMapping, req, getClient, seatalkAuth,
-        ),
+        config: publicConfig(appConfig, req, getClient, seatalkAuth),
+        state,
       });
     }),
   );
@@ -335,14 +387,17 @@ async function createApp(options = {}) {
     "/api/airflow/dags",
     requireAuth,
     asyncHandler(async (req, res) => {
-      res.json(await getRequestClient(req).listDags(req.query.owner));
+      const result = await getRequestClient(req).listDags(req.query.owner);
+      const { availableTags, ...list } = result;
+      app.locals.tagCatalog.set(activeServiceId(appConfig, req), availableTags);
+      res.json(stateStore.identity(req.session.user).isAdmin ? result : list);
     }),
   );
 
   app.patch(
     "/api/airflow/dags/:dagId/paused",
     requireAuth,
-    requireAdmin(appConfig),
+    requireAdmin,
     asyncHandler(async (req, res) => {
       res.json(
         await getRequestClient(req).setDagPaused(
@@ -377,6 +432,7 @@ async function createApp(options = {}) {
         await getRequestClient(req).listDagRuns(
           req.params.dagId,
           req.query.limit,
+          req.query.offset,
         ),
       );
     }),
@@ -385,7 +441,6 @@ async function createApp(options = {}) {
   app.post(
     "/api/airflow/dags/:dagId/dag-runs",
     requireAuth,
-    requireAdmin(appConfig),
     asyncHandler(async (req, res) => {
       res.json(
         await getRequestClient(req).triggerDag(
@@ -441,7 +496,6 @@ async function createApp(options = {}) {
   app.post(
     "/api/airflow/tasks/terminate",
     requireAuth,
-    requireAdmin(appConfig),
     asyncHandler(async (req, res) => {
       res.json(await getRequestClient(req).terminateTask(req.body || {}));
     }),
@@ -456,16 +510,20 @@ async function createApp(options = {}) {
   );
 
   app.get("/api/state", requireAuth, (req, res) => {
-    res.json(stateStore.readState(req.session));
+    res.json(stateStore.readState(req.session.user, activeServiceId(appConfig, req)));
   });
 
-  app.post("/api/state", requireAuth, (req, res) => {
-    res.json(stateStore.savePatch(req.session, req.body || {}));
-  });
+  app.post("/api/state", requireAuth, asyncHandler(async (req, res) => {
+    const serviceId = activeServiceId(appConfig, req);
+    if (req.body?.airflowServiceId && req.body.airflowServiceId !== serviceId) {
+      return res.status(409).json({ error: "SERVICE_CHANGED", message: "当前 Airflow 服务已切换。" });
+    }
+    res.json(await stateStore.savePatch(req.session.user, serviceId, req.body || {}));
+  }));
 
-  app.delete("/api/state", requireAuth, (req, res) => {
-    res.json(stateStore.clearState(req.session));
-  });
+  app.delete("/api/state", requireAuth, asyncHandler(async (req, res) => {
+    res.json(await stateStore.clearState(req.session.user));
+  }));
 
   app.post("/api/notify", requireAuth, (_req, res) => {
     res.json({ ok: true });
@@ -496,7 +554,7 @@ async function createApp(options = {}) {
         code: error.code,
         attempts: error.authDiagnostics,
       }));
-    } else {
+    } else if (!error.status || error.status >= 500) {
       console.error(error);
     }
     res.status(error.status || 500).json({
@@ -512,12 +570,19 @@ if (require.main === module) {
   createApp()
     .then((app) => {
       const { host, port } = config.server;
-      app.listen(port, host, () => {
+      const server = app.listen(port, host, () => {
         console.log(`SeaTalk SSO configured apps: ${config.seatalk.apps.length}`);
         console.log(
           `Lovito Task Hub WebApp listening at http://${host}:${port}`,
         );
       });
+      const shutdown = () => {
+        server.close();
+        server.closeIdleConnections?.();
+        app.locals.dagConf.close?.();
+      };
+      process.once("SIGTERM", shutdown);
+      process.once("SIGINT", shutdown);
     })
     .catch((error) => {
       console.error(error);

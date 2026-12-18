@@ -1,6 +1,7 @@
 node_modules/
 logs/
 .dag-conf.env
+*.service-account.json
 data/
 coverage/
 dist/

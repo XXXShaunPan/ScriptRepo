@@ -44,8 +44,7 @@ function testConfig({ admins = [], allowDevAuth = true } = {}) {
     airflow: service,
     airflowServices: [service],
     defaultAirflowServiceId: service.id,
-    cookieDir: path.join(os.tmpdir(), `airflow-webapp-test-${Date.now()}`),
-    loadDagConfFieldMapping: async () => [],
+    cookieDir: fs.mkdtempSync(path.join(os.tmpdir(), "airflow-webapp-test-")),
   };
 }
 
@@ -108,18 +107,28 @@ test("allows dev-authenticated read-only DAG listing", async () => {
   assert.equal(response.body.dags[0].dag_id, "demo_dag");
 });
 
-test("blocks non-admin trigger requests", async () => {
+test("normal users can trigger and kill tasks but cannot toggle DAGs or manage settings", async () => {
   const app = await createApp({
     config: testConfig({ admins: [] }),
-    airflowClientFactory: () => mockAirflowClient(),
+    airflowClientFactory: () => mockAirflowClient({
+      terminateTask: async ({ taskId }) => ({ taskId }),
+      setDagPaused: () => assert.fail("User must not reach Airflow"),
+    }),
   });
   const agent = request.agent(app);
 
   await agent.post("/api/auth/dev").expect(200);
   await agent
     .post("/api/airflow/dags/demo_dag/dag-runs")
-    .send({ conf: {}, runId: "manual__blocked" })
-    .expect(403);
+    .send({ conf: {}, runId: "manual__allowed" })
+    .expect(200);
+  await agent.post("/api/airflow/tasks/terminate").send({ taskId: "demo" })
+    .expect(200, { taskId: "demo" });
+  await agent.patch("/api/airflow/dags/demo/paused").send({ isPaused: true }).expect(403);
+  await agent.get("/api/admin/users").expect(403);
+  await agent.patch("/api/admin/users/any").send({ role: "admin" }).expect(403);
+  await agent.put("/api/admin/tags").send({ visibleTags: [] }).expect(403);
+  await agent.put("/api/admin/dag-conf/demo").send({ fields: [] }).expect(403);
 });
 
 test("allows admin trigger requests", async () => {
@@ -631,4 +640,205 @@ test("session persistence failure returns an error without logging a successful 
   const status = await agent.get("/api/auth/status").expect(200);
   assert.equal(status.body.authenticated, false);
   assert.deepEqual(logs, []);
+});
+
+function durableApp(t, { sheetClient, overrides = {} } = {}) {
+  const config = testConfig({ admins: ["admin"], allowDevAuth: false });
+  config.dataDir = config.cookieDir;
+  t.after(() => fs.rmSync(config.dataDir, { recursive: true, force: true }));
+  if (sheetClient) config.dagConfSheet = {
+    spreadsheetId: "mock", sheetName: "dag_run_conf", credentialsPath: "private-do-not-return",
+  };
+  const second = { ...config.airflow, id: "second", name: "Second" };
+  config.airflowServices.push(second);
+  const seatalkAuth = {
+    isConfigured: () => true,
+    verifySSOToken: async (token, appIndex) => ({
+      employeeCode: token + "-" + appIndex,
+      username: token, email: token + "@lovito.test", name: "admin",
+      raw: { appSecret: "private-profile-secret" },
+    }),
+  };
+  async function boot() {
+    const app = await createApp({ config, seatalkAuth, sheetClient,
+      airflowClientFactory: service => mockAirflowClient({
+        publicConfig: { serviceId: service.id },
+        setDagPaused: async (dag, isPaused) => ({ dag, isPaused }),
+        ...overrides,
+      }),
+    });
+    t.after(() => app.locals.dagConf.close?.());
+    return app;
+  }
+  async function login(app, username, appIndex = 1) {
+    const agent = request.agent(app);
+    await agent.post("/api/auth/seatalk").send({ ssoToken: username, appIndex }).expect(200);
+    return agent;
+  }
+  return { boot, login, config };
+}
+
+test("preferences survive restarts, empty filters, multiple services and a second SSO app", async t => {
+  const { boot, login, config } = durableApp(t);
+  const app = await boot();
+  const alice = await login(app, "alice");
+  const bob = await login(app, "bob");
+  const patch = {
+    selectedDagId: "first", selectedDagRunId: "manual__older-than-first-page",
+    selectedTaskId: "t1", tryNumber: 4, mapIndex: 0, autoTail: false, autoFollowTask: false,
+    owner: "", dagCategory: "tag:buyer", dagSearch: "listing", mobileView: "detail",
+    logScrollTop: 250, logScrollLeft: 18,
+    workspaceLayout: { dag: 310, detail: 540 }, guideTipsSeen: true,
+  };
+  await alice.post("/api/state").send({
+    ...patch, role: "admin", isAdmin: true, user: "bob", conf: { secret: "do-not-persist" },
+  }).expect(200);
+  await alice.get("/api/admin/users").expect(403); // A matching display name is not an admin identity.
+  await bob.get("/api/state").expect(200, {});
+  const switchTo = id => alice.post("/api/airflow/switch-service").send({ serviceId: id });
+  const switched = (await switchTo("second").expect(200)).body;
+  assert.equal(switched.state.guideTipsSeen, true);
+  assert.equal(switched.state.selectedDagId, undefined);
+  assert.deepEqual(switched.state.workspaceLayout, patch.workspaceLayout);
+  await alice.post("/api/state").send({ airflowServiceId: "main", owner: "stale" }).expect(409);
+  await alice.post("/api/state").send({ selectedDagId: "second-view", owner: "Another" }).expect(200);
+  await switchTo("absent").expect(400);
+
+  const newApp = await boot();
+  const user = await login(newApp, "ALICE", 2);
+  const init = (await user.get("/api/init").expect(200)).body;
+  assert.equal(init.config.serviceId, "second");
+  assert.equal(init.state.selectedDagId, "second-view");
+  assert.equal(init.config.authUser.isAdmin, false);
+  const restored = (await user.post("/api/airflow/switch-service").send({ serviceId: "main" }).expect(200)).body.state;
+  for (const [key, value] of Object.entries(patch)) assert.deepEqual(restored[key], value, key);
+  const filePath = path.join(config.dataDir, "hub-state.json");
+  const snapshot = fs.readFileSync(filePath, "utf8");
+  for (const secret of ["private-profile-secret", "do-not-persist", "test-secret", "airflow-password"]) {
+    assert.equal(snapshot.includes(secret), false);
+  }
+  assert.equal(Object.keys(JSON.parse(snapshot).users).length, 2);
+  if (process.platform !== "win32") assert.equal(fs.statSync(filePath).mode & 0o777, 0o600);
+  await user.delete("/api/state").expect(200, {});
+  await user.get("/api/state").expect(200, {});
+});
+
+test("concurrent disjoint preferences merge and a malformed state file is never overwritten", async t => {
+  const { boot, login, config } = durableApp(t);
+  const app = await boot();
+  const user = await login(app, "alice");
+  const patches = [{ dagSearch: "ads" }, { autoTail: false }, { guideTipsSeen: true }, { owner: "" }];
+  await Promise.all(patches.map(patch => user.post("/api/state").send(patch).expect(200)));
+  const reloaded = await login(await boot(), "alice");
+  const state = (await reloaded.get("/api/state")).body;
+  for (const [key, value] of Object.entries(Object.assign({}, ...patches))) assert.equal(state[key], value);
+  const file = path.join(config.dataDir, "hub-state.json");
+  fs.writeFileSync(file, '{"incomplete":');
+  await assert.rejects(boot(), /hub-state.json/);
+  assert.equal(fs.readFileSync(file, "utf8"), '{"incomplete":');
+});
+
+test("only admins see user profiles, role changes apply to existing sessions and protect the last admin", async t => {
+  const { boot, login } = durableApp(t);
+  const app = await boot();
+  const admin = await login(app, "admin");
+  const other = await login(app, "other");
+  const usersUrl = "/api/admin/users";
+  await request(app).get(usersUrl).expect(401);
+  await other.get(usersUrl).expect(403);
+  await other.post("/api/state").send({ dagSearch: "private-search" }).expect(200);
+  const usersResponse = await admin.get(usersUrl).expect(200);
+  assert.equal(usersResponse.body.users.length, 2);
+  assert.doesNotMatch(usersResponse.text, /private-search|private-profile-secret/);
+  const getUrl = name => usersUrl + "/" + usersResponse.body.users.find(u => u.username === name).id;
+  const adminUrl = getUrl("admin");
+  const otherUrl = getUrl("other");
+  const toggle = "/api/airflow/dags/demo/paused";
+  await admin.patch(adminUrl).send({ role: "user" }).expect(409);
+  await admin.patch(otherUrl).send({ role: "root" }).expect(400);
+  await admin.patch(usersUrl + "/missing").send({ role: "admin" }).expect(404);
+  await admin.patch(otherUrl).send({ role: "admin" }).expect(200);
+  await other.patch(toggle).send({ isPaused: true }).expect(200);
+  assert.equal((await other.get("/api/settings")).body.authUser.isAdmin, true);
+  await other.patch(adminUrl).send({ role: "user" }).expect(200);
+  await admin.patch(toggle).send({ isPaused: true }).expect(403);
+  await admin.patch(adminUrl).send({ role: "admin" }).expect(403);
+  assert.equal((await admin.get("/api/auth/status")).body.user.isAdmin, false);
+  const restarted = await boot();
+  await (await login(restarted, "admin")).get(usersUrl).expect(403);
+  const promoted = await login(restarted, "other");
+  await promoted.get(usersUrl).expect(200);
+  await promoted.patch(otherUrl).send({ role: "user" }).expect(409);
+});
+
+test("visible tag allow-list is global per service, empty and automatic are distinct", async t => {
+  const { boot, login } = durableApp(t);
+  const app = await boot();
+  const admin = await login(app, "admin");
+  const viewer = await login(app, "viewer");
+  const url = "/api/admin/tags";
+  const update = (serviceId, visibleTags) => admin.put(url).send({ serviceId, visibleTags });
+  await update("second", []).expect(409);
+  await update("main", ["not-a-tag"]).expect(400);
+  await update("main", ["tag:paid-ads", "tag:paid-ads"]).expect(200);
+  assert.deepEqual((await viewer.get("/api/settings")).body.visibleTags, ["tag:paid-ads"]);
+  await admin.post("/api/airflow/switch-service").send({ serviceId: "second" }).expect(200);
+  assert.equal((await admin.get("/api/init")).body.config.visibleTags, null);
+  await update("second", []).expect(200);
+  const next = await boot();
+  const nextAdmin = await login(next, "admin");
+  assert.deepEqual((await nextAdmin.get("/api/settings")).body.visibleTags, []);
+  assert.deepEqual((await (await login(next, "viewer")).get("/api/settings")).body.visibleTags, ["tag:paid-ads"]);
+  await nextAdmin.put(url).send({ serviceId: "second", visibleTags: null }).expect(200);
+  assert.equal((await nextAdmin.get("/api/settings")).body.visibleTags, null);
+});
+
+test("run listing forwards the offset and limit to the active Airflow service", async t => {
+  const { boot, login } = durableApp(t, { overrides: {
+    listDagRuns: async (dagId, limit, offset) => ({ dagId, limit, offset, has_more: true }),
+  } });
+  const user = await login(await boot(), "alice");
+  await user.get("/api/airflow/dags/a%20b/dag-runs?limit=30&offset=60").expect(200, {
+    dagId: "a b", limit: "30", offset: "60", has_more: true,
+  });
+});
+
+test("startup, views and confirmation never wait for Google; only startup and the timer read Sheets", async t => {
+  let releaseRead, releaseWrite, reads = 0, writes = 0;
+  const pendingRead = new Promise(resolve => { releaseRead = resolve; });
+  const pendingWrite = new Promise(resolve => { releaseWrite = resolve; });
+  const { boot, login } = durableApp(t, { sheetClient: {
+    read: () => { reads++; return pendingRead; },
+    write: () => { writes++; return pendingWrite; },
+  } });
+  t.after(() => { releaseRead(); releaseWrite(); });
+  const app = await boot();
+  const admin = await login(app, "admin");
+  const viewer = await login(app, "viewer");
+  const cache = app.locals.dagConf;
+  const init = (await admin.get("/api/init").timeout(1000).expect(200)).body;
+  assert.equal(init.config.dagConfStatus.ready, false);
+  const url = "/api/admin/dag-conf/demo";
+  const body = { revision: "", fields: [{ key: "shop", alias: "店铺", tips: "a\nb" }] };
+  await admin.put(url).send(body).expect(503);
+  releaseRead({ sheetId: 0, rowCount: 1000, rows: [["dag_name", "keys", "alias", "tips"]] });
+  await cache.running;
+  await viewer.put(url).send(body).expect(403);
+  const saved = await admin.put(url).send(body).timeout(1000).expect(202);
+  assert.deepEqual(saved.body.dagConfStatus.pending, ["demo"]);
+  assert.doesNotMatch(saved.text, /private-do-not-return/);
+  assert.equal(writes, 1);
+  await admin.put(url).send(body).expect(409);
+  const result = await viewer.get("/api/settings").timeout(1000).expect(200);
+  assert.deepEqual(result.body.dagConfFieldMapping[0].alias, ["店铺"]);
+  assert.deepEqual(result.body.dagConfFieldMapping[0].tips, ["a\nb"]);
+  await viewer.post("/api/reload-dag-conf-mapping").expect(200);
+  await viewer.get("/api/airflow/dags?owner=").expect(200);
+  await viewer.get("/api/init").expect(200);
+  await viewer.post("/api/airflow/switch-service").send({ serviceId: "second" }).expect(200);
+  assert.equal(reads, 1);
+  releaseWrite();
+  await cache.running;
+  assert.deepEqual(cache.status.pending, []);
+  assert.equal(reads, 1);
 });
